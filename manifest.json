@@ -1,0 +1,20 @@
+{
+  "id": "hongguo",
+  "name": "红果短剧",
+  "version": "1.0.0",
+  "description": "红果免费短剧：真人剧、漫剧、AI剧",
+  "runtime": "js",
+  "api": 1,
+  "adult": false,
+  "hosts": [
+    "api5-normal-sinfonlineb.fqnovel.com",
+    "api5-normal-sinfonlinea.fqnovel.com",
+    "*.snssdk.com",
+    "hongguoduanju.com",
+    "*.byteimg.com",
+    "*.pstatp.com",
+    "*.bytedance.com"
+  ],
+  "baseUrl": "https://api5-normal-sinfonlineb.fqnovel.com",
+  "allowEmptyCatalog": true
+}
