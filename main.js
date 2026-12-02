@@ -24,12 +24,15 @@
  *   3. 搜索未移植 provider_hongguo_search_seasons.go 的「季数补齐」：结果仍按
  *      标题相关度排序，只是同一部剧的多季可能分列。
  *   4. Go 的 goroutine/context 去重改为同进程缓存 + 顺序请求。
- *   5. 取流链路按 D:\My\code\lvguo-core-main\core\src\upstream\content.rs 重写：
+ *   5. 取流链路按 D:\My\code\core\src\upstream\content.rs 重写：
  *      独立播放设备（log5-applog passport 加密注册 + klink_egdi）、
  *      videotab / single / dynamic / legacy 四路由回退（dynamic 与 legacy 的
  *      请求体按新版 MGetVideoModelV2 / GetVideoModel 区分）、空包换身份重试、
  *      fallback_api 二级取源（key_seed + AES-128-CBC 地址解密），
- *      X-Argus/X-Ladon 用真实 Simon/Speck 签名（旧实现填时间戳会被空包拒绝）。
+ *      X-Argus/X-Ladon 用真实 Simon/Speck 签名。
+ *   6. 2026-12-02 上游新增设备风险标记位校验：X-Medusa 的 8 字节 flags 与
+ *      X-Gorgon 的 2 字节标记位必须清零，V5 的 SDK 版本码统一为 0x040a0300，
+ *      注册/取流/video_tab 统一用 74332 + PGT-AN10/HONOR/Android 12 设备画像。
  *      原 Go 版只打 multi_video_model/player，服务端改版后经常返回空包。
  */
 
@@ -39,7 +42,7 @@ const playBaseUrl = "https://api5-normal-sinfonlinea.fqnovel.com";
 const registerUrl = "https://log.snssdk.com/service/2/device_register/";
 
 const appUserAgent = "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
-const playUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+const playUserAgent = "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
 const webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
 
 const mediaReferer = "https://novel.snssdk.com/";
@@ -1681,6 +1684,10 @@ function v5Helios(ts) {
   return base64Encode(concatBytes(prefix, data));
 }
 
+/* konglong-core 2026-12-02: medusa 的 8 字节设备风险标记位必须清零 */
+const v5CleanDeviceFlags = new Uint8Array(8);
+const v5MedusaSdkCode = 0x040a0300;
+const v5PassportSdkCode = 67503104;
 const v5CarrierCon = [
   [2, 0, 3, 1],
   [1, 3, 2, 0],
@@ -1842,7 +1849,7 @@ function v5Medusa(queryHash, f13, ts, who, nowMs) {
     processNonce.started = nowMs;
   }
 
-  const flags = hexToBytes("4480000000000000");
+  const flags = v5CleanDeviceFlags;
   const secToken = v5SecToken();
   let started = processNonce.started;
   if (!started || started <= 0) {
@@ -1990,16 +1997,20 @@ function v5EncodeParams(params) {
   return params.map((param) => v5Enc(param.key) + "=" + v5Enc(param.value)).join("&");
 }
 
-function v5Gorgon(query, body, ts, rnd) {
+/*
+ * X-Gorgon 的可变部分: sdkCode 与 2 字节设备标记位。
+ * 播放 V5 用 0x040a0300 + [0,0]（风险位必须清零）；设备注册用 67503104 + [0,0]。
+ */
+function v5Gorgon(query, body, ts, rnd, sdkCode, flag0, flag1) {
   const bodyHead = new Uint8Array(4);
   if (body !== null && body !== undefined) {
     bodyHead.set(md5Bytes(body).subarray(0, 4));
   }
   const queryHash = md5Bytes(utf8Bytes(query));
 
-  const payload = concatBytes(queryHash.subarray(0, 4), bodyHead, [0, 0, 0, 0], u32le(67503104), u32be(ts));
+  const payload = concatBytes(queryHash.subarray(0, 4), bodyHead, [0, 0, 0, 0], u32le(sdkCode), u32be(ts));
 
-  const key = [0x4a, 0x40, 0x16, (rnd >>> 8) & 255, 0x47, 0x6c, 1, rnd & 255];
+  const key = [0x4a, flag0, 0x16, (rnd >>> 8) & 255, 0x47, 0x6c, flag1, rnd & 255];
   const table = new Uint8Array(256);
   for (let index = 0; index < 256; index++) {
     table[index] = index;
@@ -2025,13 +2036,13 @@ function v5Gorgon(query, body, ts, rnd) {
     mixed[index] = ~(reverse8((next ^ rotated) & 255) ^ 20) & 255;
   }
 
-  return "8404" + bytesToHex([rnd & 255, (rnd >>> 8) & 255, 0x40, 1]) + bytesToHex(mixed);
+  return "8404" + bytesToHex([rnd & 255, (rnd >>> 8) & 255, flag0, flag1]) + bytesToHex(mixed);
 }
 
 /* ------------------------------------------------------------------ 播放 Argus/Ladon */
 
 /*
- * lvguo-core sign/argus.rs 的 playback_argus / playback_ladon：
+ * konglong-core sign/argus.rs 的 playback_argus / playback_ladon：
  * V5 取流接口会校验真实 Argus（protobuf + Simon-128/256 + 固定 AES 信封）
  * 与 Ladon（Speck 变体），旧实现填 base64(时间戳) 会被服务端以 200 空包拒绝。
  */
@@ -2143,7 +2154,7 @@ function v5SignPlayback(base, params, body, nowMs) {
   const ts = Math.floor(nowMs / 1000) >>> 0;
   const hasBody = body !== null && body !== undefined;
   const bodyMd5 = hasBody ? md5Bytes(body) : new Uint8Array(16);
-  /* lvguo 每次请求都新建 PlaybackSigner：进程 nonce 与启动时间按单次请求生成 */
+  /* konglong 每次请求都新建 PlaybackSigner：进程 nonce 与启动时间按单次请求生成 */
   processNonce.value = base64UrlNoPad(randomBytes(18));
   processNonce.started = nowMs;
 
@@ -2194,7 +2205,7 @@ function v5SignPlayback(base, params, body, nowMs) {
     const rnd = new Uint8Array(randomBytes(2));
     const headers = {
       "X-Khronos": String(ts),
-      "X-Gorgon": v5Gorgon(encoded, body, ts, (rnd[0] | (rnd[1] << 8)) & 0xffff),
+      "X-Gorgon": v5Gorgon(encoded, body, ts, (rnd[0] | (rnd[1] << 8)) & 0xffff, v5MedusaSdkCode, v5CleanDeviceFlags[0], v5CleanDeviceFlags[1]),
       "X-Argus": playbackArgus(encoded, query, body, ts, readU32le(randomBytes(4), 0)),
       "X-Ladon": playbackLadon(ts, query, readU32le(randomBytes(4), 0)),
       "X-Helios": v5Helios(ts),
@@ -2873,8 +2884,9 @@ function contentKey(value) {
 const playSeedSaltHex = "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58";
 const playRegisterUrl = "https://log5-applog-lq.fqnovel.com/service/2/device_register/";
 const playAlertUrl = "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/";
-const playRegisterUserAgent = "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
-const videoTabUserAgent = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+/* 统一设备画像：设备注册 / 取流 / video_tab 共用同一 UA（konglong DeviceProfile） */
+const playRegisterUserAgent = playUserAgent;
+const videoTabUserAgent = playUserAgent;
 const fallbackUserAgent = "com.phoenix.read/71932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3;tt-ok/3.12.13.20)";
 const playDeviceTtlMs = 2 * 60 * minuteMs;
 const playRegisterPauseMs = 10 * minuteMs;
@@ -3215,7 +3227,7 @@ function betterGear(candidate, current) {
   return codecRank(candidate.codec) < codecRank(current.codec);
 }
 
-/* 与 lvguo-core pick_gear 一致：优先 1080 以内的 H.264，其次同档最优 */
+/* 与 konglong-core pick_gear 一致：优先 1080 以内的 H.264，其次同档最优 */
 function pickGear(gears, limit) {
   const maxSide = limit > 0 ? limit : 1080;
   let h264 = null;
@@ -3315,7 +3327,7 @@ function playModelOf(envelope, videoID) {
   if (data === null) {
     throw new Error("红果播放接口未返回数据");
   }
-  /* 与 lvguo 对齐：video_model_data[vid] → data["1"][vid] → data["1004"][vid] → data[vid] → data 本身 */
+  /* 与 konglong 对齐：video_model_data[vid] → data["1"][vid] → data["1004"][vid] → data[vid] → data 本身 */
   const candidates = [];
   const modelData = playJsonValue(data.video_model_data);
   if (modelData !== null && isRecord(modelData[videoID])) {
@@ -3689,7 +3701,7 @@ function playbackDerivedKey(seed) {
   return host.sha512(concatBytes(host.sha512(seed), hexToBytes(playSeedSaltHex)));
 }
 
-/* 移植 lvguo-core passport_tt_encrypt：gzip + sha512 校验 + AES-128-CBC */
+/* 移植 konglong-core passport_tt_encrypt：gzip + sha512 校验 + AES-128-CBC */
 function sealPlaybackBody(plain, seed) {
   const packed = copyBytes(host.gzip(plain));
   const gzipHeader = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
@@ -3747,29 +3759,29 @@ function registerPlaybackDevice() {
   const header = {
     aid: 8662,
     access: "wifi",
-    app_version: "7.3.9.32",
-    app_version_minor: "7.3.9.32",
-    channel: "xiaomi_8662_64",
-    device_brand: "Xiaomi",
-    device_manufacturer: "Xiaomi",
-    device_model: "23127PN0CC",
+    app_version: "7.4.3.32",
+    app_version_minor: "7.4.3.32",
+    channel: "vivo_8662_64",
+    device_brand: "HONOR",
+    device_manufacturer: "HONOR",
+    device_model: "PGT-AN10",
     device_category: "phone",
     device_platform: "android",
     os: "Android",
-    os_api: 34,
-    os_version: "14",
-    density_dpi: 460,
-    display_density: "xxxhdpi",
-    resolution: "2670x1200",
+    os_api: 31,
+    os_version: "12",
+    density_dpi: 280,
+    display_density: "xhdpi",
+    resolution: "1920x1080",
     language: "zh",
     timezone: 8,
     tz_name: "Asia/Shanghai",
     tz_offset: 28800,
     region: "CN",
     package: "com.phoenix.read",
-    version_code: 73932,
-    manifest_version_code: 73932,
-    update_version_code: 73932,
+    version_code: 74332,
+    manifest_version_code: 74332,
+    update_version_code: 74332,
     apk_first_install_time: stamp,
     cdid: cdid,
     clientudid: clientudid,
@@ -3803,26 +3815,26 @@ function registerPlaybackDevice() {
   const body = sealPlaybackBody(utf8Bytes(payload), randomBytes(32));
   const ts = Math.floor(stamp / 1000) >>> 0;
   const query = {
-    channel: "xiaomi_8662_64",
+    channel: "vivo_8662_64",
     cdid: cdid,
     openudid: openudid,
-    version_code: "73932",
-    version_name: "7.3.9.32",
+    version_code: "74332",
+    version_name: "7.4.3.32",
     device_platform: "android",
     os: "android",
     ssmix: "a",
-    device_type: "23127PN0CC",
-    device_brand: "Xiaomi",
+    device_type: "PGT-AN10",
+    device_brand: "HONOR",
     language: "zh",
-    os_api: "34",
-    os_version: "14",
-    manifest_version_code: "73932",
-    resolution: "1200*2670",
-    dpi: "460",
-    update_version_code: "73932",
+    os_api: "31",
+    os_version: "12",
+    manifest_version_code: "74332",
+    resolution: "1920*1080",
+    dpi: "280",
+    update_version_code: "74332",
     host_abi: "arm64-v8a",
     dragon_device_type: "phone",
-    pv_player: "73932",
+    pv_player: "74332",
     compliance_status: "0",
     need_personal_recommend: "1",
     player_so_load: "1",
@@ -3854,7 +3866,7 @@ function registerPlaybackDevice() {
     "X-Argus": base64Encode(u32le(ts)),
     "X-SS-Req-Ticket": String(stamp),
     "X-SS-STUB": bytesToHex(md5Bytes(body)),
-    "X-Gorgon": v5Gorgon(encoded, body, ts, nonce),
+    "X-Gorgon": v5Gorgon(encoded, body, ts, nonce, v5PassportSdkCode, 0, 0),
   };
   let response;
   try {
@@ -3906,11 +3918,11 @@ function registerPlaybackDevice() {
       method: "GET",
       url:
         playAlertUrl +
-        "?aid=8662&app_name=novelread&channel=xiaomi_8662_64&device_id=" +
+        "?aid=8662&app_name=novelread&channel=vivo_8662_64&device_id=" +
         encodeURIComponent(deviceId) +
         "&iid=" +
         encodeURIComponent(installId) +
-        "&device_platform=android&os=android&version_code=73932&version_name=7.3.9.32&_rticket=" +
+        "&device_platform=android&os=android&version_code=74332&version_name=7.4.3.32&_rticket=" +
         Date.now(),
       headers: { "User-Agent": playRegisterUserAgent },
       limit: 64 * 1024,
@@ -4124,7 +4136,7 @@ function fetchPlayRoute(route, videoID) {
 const playRouteOrder = ["videotab", "single", "dynamic", "legacy"];
 const lastPlayRoute = { route: "", at: 0 };
 
-/* 记住最近一次成功的路由，10 分钟内优先复用（与 lvguo-core 一致） */
+/* 记住最近一次成功的路由，10 分钟内优先复用（与 konglong-core 一致） */
 function orderedPlayRoutes() {
   const routes = playRouteOrder.slice();
   if (lastPlayRoute.route !== "" && Date.now() - lastPlayRoute.at < 10 * minuteMs) {
