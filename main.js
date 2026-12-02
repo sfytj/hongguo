@@ -1,50 +1,52 @@
 /*
  * 红果（hongguo）模块
  *
- * 按 D:\代码\小恐龙app\guoapp-main\native\core\provider_hongguo*.go 逐函数移植：
- *   provider_hongguo.go              目录/详情/取流总入口、网页兜底、Drama 解析
- *   provider_hongguo_app.go          目录身份、参数、分页游标、重试与设备轮换
- *   provider_hongguo_device.go       设备注册
- *   provider_hongguo_catalog.go      App 分类目录
- *   provider_hongguo_detail.go       App 详情
- *   provider_hongguo_playback.go     内容密钥（spade_a）
- *   provider_hongguo_playback_v5.go  V5 取流请求
- *   provider_hongguo_v5.go           V5 六头签名
- *   provider_hongguo_player_sign.go  目录请求 Gorgon/Argus/Ladon
- *   provider_hongguo_comment_sign.go 文字/弹幕请求签名与 SM3
- *   provider_hongguo_native_media.go 播放信息解析与清晰度选择
- *   provider_hongguo_search*.go      搜索、联想、季数补齐
- *   provider_hongguo_recommendations.go / tags.go / rankings_hongguo.go
+ * 上游接口与签名按 lvguo-core（Rust 版红果核心）重新实现，模块协议沿用 guoapp：
+ *   core/src/upstream/device.rs    设备注册（log5-applog + AES128-CBC/gzip 报文）
+ *   core/src/upstream/content.rs   目录/推荐/详情/搜索/取流/弹幕
+ *   core/src/upstream/account.rs   App 通用接口（v3 签名）
+ *   core/src/sign/mod.rs           v3 签名（Gorgon/Helios/Medusa/Argus/Ladon）
+ *   core/src/sign/v5.rs            v5 取流签名（Helios/Medusa/Carrier）
+ *   core/src/sign/argus.rs         播放 Argus/Ladon
+ *   core/src/sign/passport.rs      播放设备注册的 Passport Gorgon
  *
- * 与 Go 版的差异（均已实测）：
- *   1. 目录接口身份用 74332 / 7.4.3.32 + com.phoenix.read/72232 UA：Go 的
- *      73532/7.3.5.32 现在会被服务端以 200 空包静默拒绝。
- *   2. 榜单解析改成适配宿主 parseHtml 的节点树（Go 版用 golang.org/x/net/html
- *      的 parent 指针与 TextNode，JS 侧改用 aria-labelledby + href 定位）。
- *   3. 搜索未移植 provider_hongguo_search_seasons.go 的「季数补齐」：结果仍按
- *      标题相关度排序，只是同一部剧的多季可能分列。
- *   4. Go 的 goroutine/context 去重改为同进程缓存 + 顺序请求。
+ * 与旧版（1.3.0）的关键差异：
+ *   1. 设备注册改到 log5-applog-lf/lq.fqnovel.com，请求体 gzip + SHA512/AES128-CBC
+ *      加密（旧版走的 log.snssdk.com 明文注册已被服务端丢弃，返回 200 空包）。
+ *   2. App 接口按上游分成两套签名：
+ *      - v5（detail / 榜单目录 / 季列表 / 弹幕 / 取流）：74332 身份 + 六头；
+ *      - v3（搜索 / 推荐 / 书城 tab）：71932 身份 + Gorgon/Helios/Medusa/Argus/Ladon。
+ *      旧版详情与搜索只发 Gorgon/Argus/Ladon，缺 Helios/Medusa，被静默拒绝。
+ *   3. 取流使用独立注册的播放设备（log5-applog-lq，73932 身份），旧版复用主设备。
+ *   4. 目录/榜单按上游 cell/change 协议，推荐按书城 tab + cell/change 分页。
  */
 
 const siteBaseUrl = "https://hongguoduanju.com";
-const appBaseUrl = "https://api5-normal-sinfonlineb.fqnovel.com";
-const playBaseUrl = "https://api5-normal-sinfonlinea.fqnovel.com";
-const registerUrl = "https://log.snssdk.com/service/2/device_register/";
+const appBaseUrls = [
+  "https://api5-normal-sinfonlinea.fqnovel.com",
+  "https://api3-normal-sinfonlinea.fqnovel.com",
+];
+const playBaseUrl = appBaseUrls[0];
+const registerBaseUrl = "https://log5-applog-lf.fqnovel.com";
+const registerUrl =
+  registerBaseUrl +
+  "/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
+const playRegisterUrl = "https://log5-applog-lq.fqnovel.com/service/2/device_register/";
 
 const appUserAgent = "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+const appPostUserAgent =
+  "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
 const playUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
-const webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
+const playRegisterUserAgent =
+  "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+const contentUserAgent =
+  "com.phoenix.read/71932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3;tt-ok/3.12.13.20)";
 
 const mediaReferer = "https://novel.snssdk.com/";
 const cencScheme = "hongguo-cenc://";
-const legacySeriesPrefix = "hg-series-v1:";
-const tagPrefix = "tag:";
 const numericPattern = /^[0-9]{1,32}$/;
-const tagPattern = /^tag:cate_[0-9]{1,9}$/;
 const audioScheme = "hongguo-audio://";
 const bookPrefix = "book-";
-const audioSearchSize = 10;
-const audioSearchTab = "2";
 const bookTtlMs = 5 * 60 * 1000;
 
 const genres = [
@@ -53,18 +55,11 @@ const genres = [
   { key: "ai_series", scene: "ai_series", name: "AI剧" },
 ];
 
-/* 听书/小说：同一套书城 tab 接口，tab=5 听书、tab=2 小说 */
-const audioCategories = [
-  { key: "listen", tab: "5", name: "听书" },
-  { key: "novel", tab: "2", name: "小说" },
-];
-
 const paths = {
-  landpage: "/reading/distribution/category/landpage/v/",
   videoDetail: "/novel/player/video_detail/v1/",
   playModel: "/novel/player/multi_video_model/player/v1/",
-  searchTab: "/reading/bookapi/search/tab/v/",
-  tagLanding: "/reading/bookapi/new_category/landing/v/",
+  searchTab: "/reading/bookapi/search/tab/v1/",
+  searchSuggest: "/reading/bookapi/search/suggest/v1/",
   bookmallTab: "/reading/bookapi/bookmall/tab/v1/",
   cellChange: "/reading/bookapi/bookmall/cell/change/v1/",
   commentList: "/novel/commentapi/comment/list/",
@@ -72,8 +67,13 @@ const paths = {
   audioTone: "/reading/bookapi/audio/toneinfo/",
   audioDirectory: "/reading/bookapi/directory/all_items/v1/",
   audioPlayInfo: "/reading/reader/audio/playinfo/",
-  audioSearch: "/reading/bookapi/search/tab/v1/",
 };
+
+/* 上游编译期固定参数 */
+const deviceKdfSaltHex =
+  "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58";
+const mainDeviceVersionCode = "71932";
+const mainDeviceVersionName = "7.1.9.32";
 
 const rankingBoards = {
   "hongguo-hot": { path: "hot-drama", name: "总热播榜" },
@@ -84,7 +84,6 @@ const rankingBoards = {
 
 const secondMs = 1000;
 const minuteMs = 60 * secondMs;
-const sessionTtlMs = 30 * minuteMs;
 const detailTtlMs = 5 * minuteMs;
 const searchTtlMs = 5 * minuteMs;
 const suggestionTtlMs = 2 * minuteMs;
@@ -92,9 +91,6 @@ const danmakuTtlMs = 5 * minuteMs;
 const danmakuErrorTtlMs = 15 * secondMs;
 const danmakuMaxDurationMs = 24 * 60 * minuteMs;
 const registerPauseMs = 10 * minuteMs;
-const deviceRotations = 3;
-
-/* ------------------------------------------------------------------ 字节工具 */
 
 function bytes(size) {
   return new Uint8Array(size);
@@ -242,13 +238,6 @@ function u32be(value) {
   out[1] = (value >>> 16) & 255;
   out[2] = (value >>> 8) & 255;
   out[3] = value & 255;
-  return out;
-}
-
-function u32le16(value) {
-  const out = new Uint8Array(2);
-  out[0] = value & 255;
-  out[1] = (value >>> 8) & 255;
   return out;
 }
 
@@ -704,10 +693,20 @@ function hongguoOnlineDate(row, now) {
 /* ------------------------------------------------------------------ 状态 */
 
 const stateStore = {
-  version: 1,
+  version: 2,
   deviceId: "",
   installId: "",
   registered: false,
+  cdid: "",
+  openudid: "",
+  clientudid: "",
+  egdi: "",
+  playDeviceId: "",
+  playInstallId: "",
+  playRegistered: false,
+  playCdid: "",
+  playOpenudid: "",
+  playEgdi: "",
   helperDeviceId: "",
   helperInstallId: "",
   helperRegistered: false,
@@ -721,7 +720,6 @@ const detailCache = new Map();
 const searchCache = new Map();
 const suggestionCache = new Map();
 const danmakuCache = new Map();
-const tagCursors = {};
 const searchIds = {};
 const processNonce = { value: "", started: 0 };
 
@@ -739,10 +737,6 @@ function uuidLike() {
   return (
     hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20, 32)
   );
-}
-
-function randomHex(size) {
-  return bytesToHex(randomBytes(size));
 }
 
 function emptyCursor() {
@@ -773,21 +767,27 @@ function loadState() {
         saved = null;
       }
     }
-    if (isRecord(saved) && saved.version === 1) {
+    if (isRecord(saved) && (saved.version === 1 || saved.version === 2)) {
       applyState(saved);
     }
   }
   if (stateStore.deviceId === "" || !numericPattern.test(stateStore.deviceId)) {
-    stateStore.deviceId = newDeviceId();
+    stateStore.deviceId = "";
+    stateStore.installId = "";
+    stateStore.registered = false;
   }
   if (stateStore.installId === "" || !numericPattern.test(stateStore.installId)) {
-    stateStore.installId = newDeviceId();
+    stateStore.installId = "";
+    stateStore.registered = false;
   }
-  if (stateStore.helperDeviceId === "" || !numericPattern.test(stateStore.helperDeviceId)) {
-    stateStore.helperDeviceId = newDeviceId();
+  if (stateStore.playDeviceId === "" || !numericPattern.test(stateStore.playDeviceId)) {
+    stateStore.playDeviceId = "";
+    stateStore.playInstallId = "";
+    stateStore.playRegistered = false;
   }
-  if (stateStore.helperInstallId === "" || !numericPattern.test(stateStore.helperInstallId)) {
-    stateStore.helperInstallId = newDeviceId();
+  if (stateStore.playInstallId === "" || !numericPattern.test(stateStore.playInstallId)) {
+    stateStore.playInstallId = "";
+    stateStore.playRegistered = false;
   }
   return stateStore;
 }
@@ -803,6 +803,20 @@ function applyState(raw) {
     stateStore.installId = String(raw.installId);
   }
   stateStore.registered = raw.registered === true;
+  stateStore.cdid = String(raw.cdid || "").slice(0, 64);
+  stateStore.openudid = String(raw.openudid || "").slice(0, 64);
+  stateStore.clientudid = String(raw.clientudid || "").slice(0, 64);
+  stateStore.egdi = String(raw.egdi || "").slice(0, 4096);
+  if (numericPattern.test(String(raw.playDeviceId || ""))) {
+    stateStore.playDeviceId = String(raw.playDeviceId);
+  }
+  if (numericPattern.test(String(raw.playInstallId || ""))) {
+    stateStore.playInstallId = String(raw.playInstallId);
+  }
+  stateStore.playRegistered = raw.playRegistered === true;
+  stateStore.playCdid = String(raw.playCdid || "").slice(0, 64);
+  stateStore.playOpenudid = String(raw.playOpenudid || "").slice(0, 64);
+  stateStore.playEgdi = String(raw.playEgdi || "").slice(0, 4096);
   if (numericPattern.test(String(raw.helperDeviceId || ""))) {
     stateStore.helperDeviceId = String(raw.helperDeviceId);
   }
@@ -852,10 +866,20 @@ function catalogSnapshot() {
     feeds[name] = Object.assign({}, state.feeds[name]);
   }
   return {
-    version: 1,
+    version: 2,
     deviceId: state.deviceId,
     installId: state.installId,
     registered: state.registered,
+    cdid: state.cdid,
+    openudid: state.openudid,
+    clientudid: state.clientudid,
+    egdi: state.egdi,
+    playDeviceId: state.playDeviceId,
+    playInstallId: state.playInstallId,
+    playRegistered: state.playRegistered,
+    playCdid: state.playCdid,
+    playOpenudid: state.playOpenudid,
+    playEgdi: state.playEgdi,
     helperDeviceId: state.helperDeviceId,
     helperInstallId: state.helperInstallId,
     helperRegistered: state.helperRegistered,
@@ -865,109 +889,367 @@ function catalogSnapshot() {
 
 /* ------------------------------------------------------------------ 目录请求签名 */
 
-const playerSignKey = hexToBytes("44b9b9d9a4aef9fca493aa757ca3c2c4a496938f");
-const commentSignKeyHex = "ac1adaae95a7af94a5114ab3b3a97dd80050aa0a39314c40528caec95256c28c";
+const v3SboxB64 =
+  "+n0Ia5xZs0sEXznQOEqRmQBnpiCf9U2Ccybu3xhmgzOAAxn72f6uqqmwUsYL83klTni0NqxdGieeiNu9PGPsSRXBMB/cuFbUbM3KCUPINaPvHvSW0vwOcnuUhNHqRVpiAj/TEoE0K91+5ijypUYTATsh9mE3KSoN7Yyvv51cuyR2D3XkU4nhmI2xmmVwT1RMWKtub4sjxAcRDLrPoKSO2AU9FLLadMPX577Wf95IFj6FkKFVt3dCIsmGUC4X+WQxLJvxbRxEaOPpqJOXyzJX6+Vxaq3AzMfF/WAdoi1Hp+JRaV56zgpBtpWP97mH4DoGEIq1+FvV8LyS/3wvwugbQOwb2r26mJEMsiuDQTRn+wrYdrVGBVlhI3WQhyrjUBVMrLF5667llUcEaPCGPVGLD8qO5LlO8hKCvA7V9+8oJc9bXelqVQLhM76T5/WtnT45JKji+hdX0HoNCDDWuKON/QeaxB5uImSX0h2wv0VmP2zd2yeApxHcpsVS+MC2yFwAc2B7oBkTqsk1SEvTpM2fmfMQREBUfin0Bh+iq6EvPPavhWI2IX9e3yAas7Tm/3KEj2UmlFp36kN4x0rMLBRrxuh0U/zUHM4xcAMYjJY4MonxOl/X+alpt2M3WMI7w3HLnpIBigtNiJu7T21v4P6lSd5WFgntnMEt7oF92XzRLkJbTcGmXepE/UVOG6E/0YnhfS+q26utWcuxzpooyeD2cDlK1/8w9d28VzsRjbLuALbmGlp8+d7EzS6Au7lMpZ+ECMZvQmzwJ+eLOpxR+2chdUExp8ogQyq3v9l68rX4jCwjg0+PYKAEEzcU4wHFY2ZcdIHfWL1okD3SszT0GZMyKdZJrg1L2AeerB4tC0C4crp2EHGo5FYdSP7lwkeR2ocmnR+Ia8CYviUJlzOjhRZef9xuVOn3qcjow3fQgivsAmKKkg4+sA8F8/GWeDiGNhg8JM8KtFPMYWWkx5TVFX5t73kiNRJqjlIGVXtGZFCV4gzt0xcDopuZ6xz8r9Rzafpf9ywev8jh8592gHFIqpStZPuJxmDDMrNN0uBE3V+oscdoIzTJbRJ/t+sVvqnReJOgDJKk10fjisJwqyZBmnmn2BSFj8BvVtCMEbkuPOKdzw7eA11GPs04Qw8zWtkaZWwiO/wwpojqN6K0jY5RnNZA7vn4hPSul+nKCkVnVwQvg1zVxcSCtqORmB9KrJaBbssbCQivGJVJfVTt+hYxOtq4ZvWl8f4QAQZ0zGPffCgl9s6yT4vlvIdpu4YhBwA25wtQWZsc6GJYGWHyvSdeuh3mmUI9DSq13Fsp8C1MU3tqc04/df9LoTUXVXI5INOw/e8C7Hd+5CvbkMEFnnrUUmskEw==";
 
-function padPkcs7(data) {
-  const padding = 16 - (data.length % 16);
-  const out = new Uint8Array(data.length + padding);
-  out.set(data);
-  out.fill(padding, data.length);
-  return out;
+const v3AesCon = [
+  [1, 0, 2, 3],
+  [2, 0, 3, 1],
+  [0, 1, 3, 2],
+  [1, 0, 2, 3],
+];
+const v3AesOrder = [
+  [0, 9, 14, 11, 4, 13, 2, 7, 8, 1, 6, 15, 12, 5, 10, 3],
+  [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
+  [0, 9, 14, 7, 4, 13, 2, 11, 8, 1, 6, 3, 12, 5, 10, 15],
+  [0, 9, 14, 11, 4, 13, 2, 7, 8, 1, 6, 15, 12, 5, 10, 3],
+];
+const v3AesInitial = [0xca025ddc, 0x823dc546, 0xc9420583, 0xc298225f];
+const v3HashBases = [0xc4a78580, 0xb3c0fd39, 0xc58c5686, 0xc9aa3ba7, 0xf5a7adf2, 0x963c2ed1];
+const v3HashTables = [
+  [101, 5, 7, 6, 3, 2, 1, 0, 5, 4, 3],
+  [96, 0, 6, 7, 5, 3, 2, 1, 5, 4, 4],
+  [96, 7, 6, 2, 1, 4, 0, 5, 4, 3, 5],
+  [99, 3, 6, 2, 4, 5, 1, 0, 0, 7, 6],
+  [96, 0, 5, 6, 7, 3, 1, 2, 5, 4, 4],
+  [100, 2, 0, 3, 5, 4, 6, 7, 2, 1, 5],
+];
+
+let v3SboxCache = null;
+function v3SboxBytes() {
+  if (v3SboxCache === null) {
+    v3SboxCache = copyBytes(host.base64Decode(v3SboxB64));
+  }
+  return v3SboxCache;
 }
 
-function appendVarint(out, field, value) {
-  appendUvarint(out, field * 8);
-  appendUvarint(out, value);
-  return out;
-}
-
-function appendBytesField(out, field, value) {
-  const bytes = copyBytes(value);
-  appendUvarint(out, field * 8 + 2);
-  appendUvarint(out, bytes.length);
-  for (const byte of bytes) {
-    out.push(byte);
-  }
-  return out;
-}
-
-function gorgonSignature(query, body, stamp) {
-  const payload = new Uint8Array(20);
-  const queryHash = md5Bytes(query);
-  payload.set(queryHash.subarray(0, 4), 0);
-  if (body !== null && body !== undefined) {
-    const bodyHash = md5Bytes(body);
-    payload.set(bodyHash.subarray(0, 4), 4);
-  }
-  payload[12] = 0;
-  payload[13] = 6;
-  payload[14] = 11;
-  payload[15] = 28;
-  payload.set(u32be(stamp >>> 0), 16);
-
-  for (let index = 0; index < payload.length; index++) {
-    payload[index] = (payload[index] ^ playerSignKey[index]) & 255;
-  }
-  for (let index = 0; index < payload.length; index++) {
-    const mixed = (rotl8(payload[index], 4) ^ payload[(index + 1) % payload.length]) & 255;
-    payload[index] = (reverse8(mixed) ^ 0xff ^ payload.length) & 255;
-  }
-  return bytesToHex(concatBytes([0x84, 0x04, 0x40, 0x1c, 0, 0], payload));
-}
-
-function argusCipher(data, key) {
-  const seed = concatBytes(key, [0x3c, 0xcc, 0x56, 0x7b], key);
-  const derived = sm3(seed);
-  const rounds = new Array(72);
-  for (let index = 0; index < 4; index++) {
-    rounds[index] = readU64le(derived, index * 8);
-  }
-  const tailConstant = 0x3dc94c3a046d678bn;
-  for (let index = 4; index < rounds.length; index++) {
-    let mixed = (rotl64(rounds[index - 1], -3) ^ rounds[index - 3]) & mask64;
-    mixed = (mixed ^ rotl64(mixed, -1)) & mask64;
-    const bit = (tailConstant >> BigInt((index - 4) % 62)) & 1n;
-    rounds[index] = ((~rounds[index - 4] & mask64) ^ mixed ^ bit ^ 3n) & mask64;
-  }
-  for (let offset = 0; offset < data.length; offset += 16) {
-    let left = readU64le(data, offset);
-    let right = readU64le(data, offset + 8);
-    for (const round of rounds) {
-      const next = (left ^ (rotl64(right, 1) & rotl64(right, 8)) ^ rotl64(right, 2) ^ round) & mask64;
-      left = right;
-      right = next;
+function v3SumMd5(data) {
+  let check = 0x20220420;
+  const count = Math.min(12, data.length);
+  for (let index = 0; index < count; index++) {
+    let temp;
+    if ((index & 1) === 0) {
+      temp = (check >>> 3) ^ check;
+      check = (data[index] ^ (check << 7)) >>> 0;
+    } else {
+      temp = (check >>> 5) ^ check;
+      check = ~(data[index] | (check << 11)) >>> 0;
     }
-    writeU64le(data, offset, left);
-    writeU64le(data, offset + 8, right);
+    check = (check ^ temp) >>> 0;
   }
-  return data;
+  return ((check | 4) ^ 0x1000000) >>> 0;
 }
 
-const argusMask = new Uint8Array([0xd0, 0x4f, 0xfd, 0xff, 0xd0, 0x4f, 0xfd, 0xff]);
-
-function argusSeal(message, key) {
-  let data = argusCipher(padPkcs7(message), key);
+function v3GetIv(initial, data) {
+  let value = initial >>> 0;
   for (let index = 0; index < data.length; index++) {
-    data[index] = (data[index] ^ argusMask[index % 8]) & 255;
+    const byte = data[index];
+    if ((index & 1) === 0) {
+      value = ((value >>> 4) ^ value ^ (value << 6) ^ byte) >>> 0;
+    } else {
+      value = ~(((value >>> 7) ^ value ^ (byte | (value << 12))) >>> 0) >>> 0;
+    }
   }
-  let sealed = concatBytes(argusMask, data);
-  sealed.reverse();
-  const container = padPkcs7(concatBytes([0xa6, 0xe7, 0x83, 0xee, 0x70, 0x01, 0x10, 0x09, 0x18], sealed, [0x56, 0x7b]));
-  const aesKey = md5Bytes(key.subarray(0, 16));
-  const iv = md5Bytes(key.subarray(16, 32));
-  const encrypted = host.aesCbcEncrypt(aesKey, iv, container);
-  return base64Encode(concatBytes([0x3c, 0xcc], encrypted));
+  return value >>> 0;
 }
 
-/* 注意：密钥材料是 md5(prefix + aid)，与真正加密的 payload 文本不是同一段 */
-function ladonSeal(payloadText, secretText, prefix) {
-  const hash = md5Bytes(concatBytes(prefix, utf8Bytes(secretText)));
-  const digest = utf8Bytes(bytesToHex(hash));
-  let left = readU64le(digest, 0);
-  let right = readU64le(digest, 8);
-  const queue = [readU64le(digest, 16), readU64le(digest, 24)];
+function v3Iv(queryHash, bodyMd5, ts) {
+  return v3GetIv(v3GetIv(v3GetIv(0x20230928, queryHash), bodyMd5), u32le(ts));
+}
+
+function v3Branch(query, body, ts) {
+  const bodyMd5 = body !== null && body !== undefined ? md5Bytes(body) : new Uint8Array(16);
+  return (v3Iv(sm3(utf8Bytes(query)), bodyMd5, ts) & 15) % 3;
+}
+
+function v3HashFilter(queryHash, bodyMd5, ts) {
+  const value = v3Iv(queryHash, bodyMd5, ts);
+  if ((value & 15) % 3 !== 0) {
+    throw new Error("红果签名分支不匹配");
+  }
+  const index = ((value & 15) / 3) | 0;
+  const base0 = v3HashBases[index];
+  const count = (base0 + ts) >>> 0;
+
+  const table = new Uint32Array(64);
+  for (let index = 0; index < 64; index++) {
+    table[index] = rotl32(v5HashTable[index], -((count + 1) & 255));
+  }
+  const shift = (count + 2) & 7;
+  const padding = new Uint8Array(4);
+  [0xfa, 0x45, 0x61, 0xd7].forEach((item, index) => {
+    padding[index] = ((item | (item << 8)) >>> shift) & 255;
+  });
+
+  const data = concatBytes(queryHash, bodyMd5, u32le(ts), padding, [0, 0, 0, 0, 0, 0, 1, 0xa0]);
+  const words = [];
+  for (let index = 0; index < data.length; index += 4) {
+    words.push(readU32be(data, index));
+  }
+  for (let index = 0; index < 112; index++) {
+    const x = words[index + 1];
+    const y = words[index + 14];
+    words.push(
+      add32(
+        words[index],
+        words[index + 9],
+        (rotl32(x, 14) ^ rotl32(x, 25) ^ (x >>> 3)) >>> 0,
+        (rotl32(y, 13) ^ rotl32(y, 15) ^ (y >>> 10)) >>> 0,
+      ),
+    );
+  }
+
+  const initial = [0x7aba4fc8, 0x67166507, 0x6403fa00, 0x340f512f, 984304912, 3005047866, 2874125293, 2152413264].map(
+    (item) => rotl32(item, -count),
+  );
+  const state = initial.slice();
+  const c = v3HashTables[index];
+  for (let index = 0; index < c[0]; index++) {
+    const base = (base0 + index) >>> 0;
+    const n1 = (((state[c[3]] ^ state[c[4]]) & state[c[1]]) ^ state[c[3]]) >>> 0;
+    const n2 = (rotl32(state[c[1]], 26) ^ rotl32(state[c[1]], 21) ^ rotl32(state[c[1]], 7)) >>> 0;
+    const n4 = add32(words[base & 127], n1, n2, table[base & 63], state[c[5]]);
+    const n5 = (rotl32(state[c[2]], 30) ^ rotl32(state[c[2]], 19) ^ rotl32(state[c[2]], 10)) >>> 0;
+    const n6 = ((state[c[2]] & state[c[6]]) | ((state[c[2]] | state[c[6]]) & state[c[7]])) >>> 0;
+    const old = state[c[9]];
+    const last = state[7];
+    for (let slot = 7; slot >= 1; slot--) {
+      state[slot] = state[slot - 1];
+    }
+    state[0] = last;
+    state[c[10]] = add32(n5, n6, n4);
+    state[c[8]] = (old + n4) >>> 0;
+  }
+
+  const folded = new Uint8Array(16);
+  for (let index = 0; index < 8; index++) {
+    const word = (state[index] + initial[index]) >>> 0;
+    folded[index * 4] = (word >>> 24) & 255;
+    folded[index * 4 + 1] = (word >>> 16) & 255;
+    folded[index * 4 + 2] = (word >>> 8) & 255;
+    folded[index * 4 + 3] = word & 255;
+  }
+  const output = new Uint8Array(16);
+  for (let index = 0; index < 16; index++) {
+    output[index] = folded[index] ^ folded[16 + index];
+  }
+  return concatBytes(output, u32le(v3SumMd5(output)));
+}
+
+function v3Xor32(a, b) {
+  const out = new Uint8Array(a.length);
+  for (let index = 0; index < a.length; index++) {
+    out[index] = (a[index] ^ b[index % b.length]) & 255;
+  }
+  return out;
+}
+
+function v3AesCreate(key, ts) {
+  const word = ts & 3;
+  const source = v3SboxBytes();
+  const box = new Uint8Array(256);
+  for (let index = 0; index < 256; index++) {
+    box[index] = source[word * 256 + index];
+  }
+  const con = v3AesCon[word];
+  const order = v3AesOrder[word];
+  const initial = v3AesInitial[word];
+
+  const init4 = u32le(initial);
+  const ex = new Array(48).fill(0);
+  for (let index = 0; index < 16; index++) {
+    ex[index] = (init4[index % 4] ^ key[index % key.length]) & 255;
+  }
+  let rounds = 8;
+  for (let index = 4; index < 12; index++) {
+    const at = 4 * (index - 1);
+    let x = ex[at];
+    let y = ex[at + 1];
+    let z = ex[at + 2];
+    let w = ex[at + 3];
+    if ((index & 3) === 0) {
+      const mixed = (((initial >>> (rounds & 24)) ^ box[y]) & 255) >>> 0;
+      y = box[z];
+      z = box[w];
+      w = box[x];
+      x = mixed;
+    }
+    rounds += 2;
+    ex[at + 4] = x ^ ex[at - 12];
+    ex[at + 5] = y ^ ex[at - 11];
+    ex[at + 6] = z ^ ex[at - 10];
+    ex[at + 7] = w ^ ex[at - 9];
+  }
   const keys = [];
+  for (let index = 0; index < 12; index++) {
+    keys.push([ex[index * 4], ex[index * 4 + 1], ex[index * 4 + 2], ex[index * 4 + 3]]);
+  }
+  return { box, con, order, keys };
+}
+
+function v3AesXtime(value) {
+  let out = value << 1;
+  if ((value & 128) !== 0) {
+    out ^= 0x1b;
+  }
+  return out & 255;
+}
+
+function v3AesAddCon(ctx, rows, offset) {
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      rows[i][j] ^= ctx.keys[offset + i][ctx.con[j]];
+    }
+  }
+}
+
+function v3AesBlock(ctx, value) {
+  const rows = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      rows[i][j] = value[i * 4 + j];
+    }
+  }
+  v3AesAddCon(ctx, rows, 0);
+
+  for (let round = 1; round <= 2; round++) {
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        rows[i][j] = ctx.box[rows[i][j]];
+      }
+    }
+    const before = rows.map((row) => row.slice());
+    for (let i = 0; i < 4; i++) {
+      rows[i] = before[ctx.con[i]].slice();
+    }
+    const flat = new Array(16);
+    for (let index = 0; index < 16; index++) {
+      flat[index] = rows[(index / 4) | 0][index % 4];
+    }
+    for (let index = 0; index < 16; index++) {
+      rows[(index / 4) | 0][index % 4] = flat[ctx.order[index]];
+    }
+    if (round === 1) {
+      for (let i = 0; i < 4; i++) {
+        const old = rows[i].slice();
+        rows[i] = [old[ctx.con[0]], old[ctx.con[1]], old[ctx.con[2]], old[ctx.con[3]]];
+      }
+      for (let i = 0; i < 4; i++) {
+        const total = rows[0][i] ^ rows[1][i] ^ rows[2][i] ^ rows[3][i];
+        const first = rows[0][i];
+        rows[0][i] ^= total ^ v3AesXtime(rows[0][i] ^ rows[1][i]);
+        rows[1][i] ^= total ^ v3AesXtime(rows[1][i] ^ rows[2][i]);
+        rows[2][i] ^= total ^ v3AesXtime(rows[2][i] ^ rows[3][i]);
+        rows[3][i] ^= total ^ v3AesXtime(rows[3][i] ^ first);
+      }
+    }
+    v3AesAddCon(ctx, rows, round * 4);
+  }
+
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      rows[i][j] ^= ctx.keys[4 + i][j];
+    }
+  }
+  const out = new Uint8Array(16);
+  for (let index = 0; index < 16; index++) {
+    out[index] = rows[(index / 4) | 0][index % 4] & 255;
+  }
+  return out;
+}
+
+function v3AesV3Encrypt(source, key, ivb, ts) {
+  if (source.length < 248) {
+    throw new Error("红果签名数据过短");
+  }
+  const plaintext = new Uint8Array(32);
+  for (let index = 0; index < 31; index++) {
+    const at = index * 8;
+    plaintext[index] =
+      (((source[at] >>> 4) & 2) |
+        (source[at + 1] & 64) |
+        ((source[at + 2] >>> 2) & 1) |
+        ((source[at + 3] << 3) & 128) |
+        ((source[at + 4] >>> 1) & 4) |
+        ((source[at + 5] << 3) & 16) |
+        ((source[at + 6] << 5) & 32) |
+        ((source[at + 7] >>> 4) & 8)) &
+      255;
+  }
+  plaintext[31] = 1;
+
+  const ctx = v3AesCreate(key, ts);
+  const first = v3AesBlock(ctx, v3Xor32(plaintext.subarray(0, 16), ivb));
+  const second = v3AesBlock(ctx, v3Xor32(plaintext.subarray(16), first));
+  const material = concatBytes(first, second);
+
+  const out = new Uint8Array(source.length + 1);
+  out[0] = material[31];
+  out.set(source, 1);
+  for (let index = 0; index < 31; index++) {
+    const at = 1 + index * 8;
+    const k = material[index];
+    out[at] = (out[at] & 0xdf) | ((k << 4) & 32);
+    out[at + 1] = (out[at + 1] & 0xbf) | (k & 64);
+    out[at + 2] = (out[at + 2] & 0xfb) | ((k << 2) & 4);
+    out[at + 3] = (out[at + 3] & 0xef) | ((k >>> 3) & 16);
+    out[at + 4] = (out[at + 4] & 0xf7) | ((k + k) & 8);
+    out[at + 5] = (out[at + 5] & 0xfd) | ((k >>> 3) & 2);
+    out[at + 6] = (out[at + 6] & 0xfe) | ((k >>> 5) & 1);
+    out[at + 7] = (out[at + 7] & 0x7f) | ((k << 4) & 128);
+  }
+  return out;
+}
+
+function v3DeviceProto(deviceId) {
+  return v5Proto([
+    v5Num(1, 1),
+    v5Num(2, 2),
+    v5TextField(3, "8662"),
+    v5TextField(4, deviceId),
+    v5TextField(5, "Ai6svO3PyrwDOUSmO6ZcResxu"),
+    v5TextField(6, "!noperm!"),
+    v5Num(7, -888888),
+    v5Num(8, -888888),
+    v5Num(9, 3),
+    v5Num(10, -888888),
+    v5TextField(11, "!notset!"),
+    v5TextField(12, "Asia/Shanghai,8"),
+    v5TextField(13, "zh_CN"),
+    v5Num(14, 4),
+    v5Flt(16, 255.24993896484375),
+    v5Flt(17, 35.58599090576172),
+    v5Flt(18, 3.467449188232422),
+    v5Flt(19, 3.467449188232422),
+    v5Flt(20, 255.1754913330078),
+    v5Flt(21, 42.17544174194336),
+    v5TextField(22, "16"),
+    v5Num(23, 41),
+    v5Num(24, 36),
+    v5Num(25, 1728388016635),
+    v5Num(26, 1728388016635),
+    v5Num(27, 1728388016635),
+    v5Num(28, 1728388016637),
+    v5Num(29, -1),
+    v5TextField(30, "25053RT47C"),
+    v5TextField(31, "Redmi"),
+    v5TextField(32, "25053RT47C"),
+    v5TextField(33, "25053RT47C"),
+    v5TextField(34, "Xiaomi"),
+    v5TextField(35, "Redmi"),
+    v5TextField(36, "Redmi"),
+    v5Num(38, 31),
+  ]);
+}
+
+function v3Helios(ts, rnd) {
+  const seed = concatBytes(u32le(rnd), utf8Bytes("8662"));
+  const ascii = utf8Bytes(bytesToHex(md5Bytes(seed)));
+  const words = [readU64le(ascii, 0), readU64le(ascii, 8)];
+  const queue = [readU64le(ascii, 16), readU64le(ascii, 24)];
+  const keys = [];
+  let left = words[0];
+  let right = words[1];
   for (let index = 0; index < 34; index++) {
     keys.push(left);
     const mixed = (((rotl64(right, -8) + left) & mask64) ^ BigInt(index)) & mask64;
@@ -975,124 +1257,702 @@ function ladonSeal(payloadText, secretText, prefix) {
     left = (mixed ^ rotl64(left, 3)) & mask64;
     right = queue.shift();
   }
-  const data = padPkcs7(utf8Bytes(payloadText));
+
+  const data = v5Pad16(utf8Bytes(ts + "-1588093228-8662"));
   for (let offset = 0; offset < data.length; offset += 16) {
     let a = readU64le(data, offset);
     let b = readU64le(data, offset + 8);
     for (const key of keys) {
-      const next = (key ^ ((a + rotl64(b, -8)) & mask64)) & mask64;
-      a = (next ^ rotl64(a, 3)) & mask64;
-      b = next;
+      b = (key ^ ((a + rotl64(b, -8)) & mask64)) & mask64;
+      a = (b ^ rotl64(a, 3)) & mask64;
     }
     writeU64le(data, offset, a);
     writeU64le(data, offset + 8, b);
   }
-  return base64Encode(concatBytes(prefix, data));
+  return base64Encode(concatBytes(u32le(rnd), data));
 }
 
-function playerArgus(query, body, stamp, deviceId, nonce) {
-  const key = hexToBytes(commentSignKeyHex);
-  const bodyHashSource = body !== null && body !== undefined ? md5Bytes(body) : new Uint8Array(16);
-  const bodyHash = sm3(bodyHashSource);
-  const queryHash = sm3(utf8Bytes(query));
+function v3Medusa(rawUrl, body, ts, deviceId, version, nowMs) {
+  const bodyMd5 = body !== null && body !== undefined ? md5Bytes(body) : new Uint8Array(16);
+  const mark = rawUrl.indexOf("?");
+  const query = mark >= 0 ? utf8Bytes(rawUrl.slice(mark + 1)) : new Uint8Array(0);
+  const querySm3 = sm3(query);
+  const filter = v3HashFilter(querySm3, bodyMd5, ts);
 
-  let counters = [];
-  counters = appendVarint(counters, 1, 1);
-  counters = appendVarint(counters, 2, 1);
-  counters = appendVarint(counters, 3, 1);
-  counters = appendVarint(counters, 7, 3348294860);
+  const nested = v5Proto([v5Num(1, 111), v5Num(2, 10), v5Num(3, 694367), v5Num(5, 586952199)]);
+  const messageRand = v3RandomInt();
+  const envLaunch = Math.floor(v3RandomFloat() * 21) + 100;
+  const envPid = Math.floor(v3RandomFloat() * 2000) + 10001;
+  const sub13 = v5Proto([v5Num(1, Math.floor(nowMs / 1000)), v5Num(2, -2), v5Num(4, 200)]);
+  const env = v5Proto([
+    v5Num(1, envLaunch),
+    v5Num(2, 146331399),
+    v5Num(3, 146331396),
+    v5Num(5, 7),
+    v5TextField(6, "v04.06.04.03-bugfix"),
+    v5Num(7, envPid),
+    v5BytesField(12, v3DeviceProto(deviceId)),
+    v5BytesField(13, sub13),
+    v5TextField(14, version),
+  ]);
 
-  let environment = [];
-  environment = appendBytesField(environment, 1, utf8Bytes("25053RT47C"));
-  environment = appendBytesField(environment, 2, utf8Bytes("16"));
-  environment = appendBytesField(environment, 3, utf8Bytes("update_64"));
-  environment = appendVarint(environment, 4, 2147483648);
+  const queryHash = sm3(concatBytes(query, bodyMd5, utf8Bytes("none")));
 
-  let message = [];
-  message = appendVarint(message, 1, 0x20200929 * 2);
-  message = appendVarint(message, 2, 2);
-  message = appendVarint(message, 3, readU32le(nonce, 6) & 0x7fffffff);
-  message = appendBytesField(message, 4, utf8Bytes("8662"));
-  message = appendBytesField(message, 5, utf8Bytes(deviceId));
-  message = appendBytesField(message, 6, utf8Bytes("1611921764"));
-  message = appendBytesField(message, 7, utf8Bytes("7.4.3.32"));
-  message = appendBytesField(message, 8, utf8Bytes("v04.07.01-ml-android"));
-  message = appendVarint(message, 9, 135135744);
-  message = appendBytesField(message, 10, new Uint8Array(8));
-  message = appendVarint(message, 11, 0);
-  message = appendVarint(message, 12, stamp * 2);
-  message = appendBytesField(message, 13, bodyHash.subarray(0, 6));
-  message = appendBytesField(message, 14, queryHash.subarray(0, 6));
-  message = appendBytesField(message, 15, counters);
-  message = appendBytesField(message, 16, new Uint8Array(0));
-  message = appendBytesField(message, 20, utf8Bytes("none"));
-  message = appendVarint(message, 21, 738);
-  message = appendBytesField(message, 23, environment);
-  message = appendVarint(message, 25, 2);
+  const message = v5Proto([
+    v5BytesField(1, hexToBytes("f7e85ffad7d7dc3bd62ac87057cf6118")),
+    v5Num(2, 3),
+    v5Num(3, messageRand),
+    v5TextField(4, "8662"),
+    v5TextField(5, deviceId),
+    v5TextField(6, "1588093228"),
+    v5TextField(7, version),
+    v5TextField(8, "v04.06.04-ml-android"),
+    v5Num(9, 67503104),
+    v5BytesField(10, hexToBytes("4001000000000000")),
+    v5Num(12, ts),
+    v5BytesField(13, filter),
+    v5BytesField(14, querySm3.subarray(0, 6)),
+    v5BytesField(15, nested),
+    v5TextField(16, "AXYQOS6n2m60x1fVZHIrH3iol"),
+    v5Num(17, ts),
+    v5BytesField(19, queryHash),
+    v5TextField(20, "none"),
+    v5Num(21, 312),
+    v5BytesField(23, env),
+    v5TextField(
+      24,
+      '{"cmr":16777216,"cmr2":16777216,"un_h":1879194040,"vpn":0,"kd":0,"fkd":3672518972,"pd":-1872573247,"dyn":"","do":0,"tk":true}',
+    ),
+  ]);
 
-  return argusSeal(new Uint8Array(message), key);
-}
+  const nonce = v3RandomInt();
+  const signKey = hexToBytes("8ebdfa3806ecc5cee79423e6029ed82540bc2218bb7eaef71cb691f7aa8aa2f5");
+  const hash = sm3(concatBytes(signKey, u32le(nonce), signKey));
+  const high = (nonce >>> 16) & 255;
+  const seedValue = ~(((high << 11) | (nonce >>> 24)) ^ (high >>> 5) ^ high) >>> 0;
+  const seed = u32le(seedValue);
 
-function playerLadon(aid, stamp, prefix) {
-  return ladonSeal(stamp + "-1611921764-" + aid, aid, prefix);
-}
-
-function signPlayerRequest(url, query, body, nowMs) {
-  const stamp = Math.floor(nowMs / 1000) >>> 0;
-  const headers = {
-    "X-Khronos": String(stamp),
-    "X-Gorgon": gorgonSignature(query, body, stamp),
-    "X-SS-Req-Ticket": String(nowMs),
-  };
-  if (body !== null && body !== undefined) {
-    headers["X-SS-STUB"] = bytesToHex(md5Bytes(body)).toUpperCase();
+  const transformed = concatBytes(hexToBytes("4001000000000000"), v5Xmxor(message, hash));
+  transformed.reverse();
+  for (let index = 0; index < transformed.length; index++) {
+    transformed[index] = (transformed[index] ^ seed[~index & 3]) & 255;
   }
-  const nonce = randomBytes(11);
-  headers["X-Argus"] = playerArgus(query, body, stamp, deviceIdFromQuery(query), nonce);
-  headers["X-Ladon"] = playerLadon(aidFromQuery(query), stamp, nonce.subarray(2, 6));
-  return headers;
+
+  const check = (((querySm3[0] & 63) << 14) | 0x18000001 | ((filter[0] & 63) << 8)) >>> 0;
+  const packed = concatBytes(
+    [0x35],
+    u32le(v3RandomInt()),
+    u32le(check),
+    transformed,
+    [(nonce >>> 16) & 255, (nonce >>> 24) & 255],
+  );
+
+  const encrypted = v3AesV3Encrypt(
+    packed,
+    hexToBytes("f1593376766ea98d34f31b057a9d5be4"),
+    hexToBytes("1fe109a4125283f418de9e051a969e12"),
+    ts,
+  );
+
+  const vector = hexToBytes("03000000f7e85ffad7d7dc3bd62ac87057cf6118");
+  const prefix = new Uint8Array(20);
+  for (let index = 0; index < 20; index += 4) {
+    const value = (readU32le(vector, index) ^ ts) >>> 0;
+    prefix.set(u32le(value), index);
+  }
+  return base64Encode(
+    concatBytes(prefix, [nonce & 255, (nonce >>> 8) & 255, 0, 1], encrypted),
+  );
 }
 
-function deviceIdFromQuery(query) {
-  const match = /(?:^|&)device_id=([^&]*)/.exec(query);
-  return match ? decodeURIComponent(match[1].replace(/\+/g, " ")) : "";
+function v3RandomFloat() {
+  const data = randomBytes(4);
+  return (readU32le(data, 0) >>> 0) / 4294967296;
 }
 
-function aidFromQuery(query) {
-  const match = /(?:^|&)aid=([^&]*)/.exec(query);
-  return match ? decodeURIComponent(match[1].replace(/\+/g, " ")) : "";
+function v3RandomInt() {
+  return readU32le(randomBytes(4), 0) >>> 0;
+}
+
+function v3EncComponent(value) {
+  let out = "";
+  for (const byte of utf8Bytes(value)) {
+    const char = String.fromCharCode(byte);
+    if (/[0-9A-Za-z_.~*-]/.test(char)) {
+      out += char;
+    } else if (byte === 0x20) {
+      out += "%20";
+    } else {
+      out += "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+    }
+  }
+  return out;
+}
+
+function v3EncodeParams(params) {
+  return params.map((param) => v3EncComponent(param.key) + "=" + v3EncComponent(param.value)).join("&");
+}
+
+function v3SetParam(params, key, value) {
+  for (const param of params) {
+    if (param.key === key) {
+      param.value = value;
+      return;
+    }
+  }
+  params.push({ key, value });
+}
+
+function signV3(base, params, body, deviceId, version, nowMs) {
+  const ts = Math.floor(nowMs / 1000) >>> 0;
+  for (let offset = 0; offset < 128; offset++) {
+    const ticket = nowMs + offset;
+    const merged = params.map((param) => ({ key: param.key, value: param.value }));
+    v3SetParam(merged, "ts", String(ts));
+    v3SetParam(merged, "_rticket", String(ticket));
+    const query = v3EncodeParams(merged);
+    if (v3Branch(query, body, ts) !== 0) {
+      continue;
+    }
+    const url = base + "?" + query;
+    const rnd = Math.floor(v3RandomFloat() * 65536) & 0xffff;
+    const headers = {
+      "User-Agent": body !== null && body !== undefined ? appPostUserAgent : appUserAgent,
+      Accept: "application/json; charset=utf-8,application/x-protobuf",
+      "x-ss-req-ticket": String(ticket),
+      "x-tt-request-tag": "t=0;n=0",
+      "sdk-version": "2",
+      "passport-sdk-version": "50561",
+      "x-xs-from-web": "0",
+      "x-khronos": String(ts),
+      "x-ladon": base64Encode(u32be(ts)),
+      "x-argus": base64Encode(u32le(ts)),
+      "x-gorgon": v5Gorgon(query, body, ts, rnd),
+      "x-helios": v3Helios(ts, rnd),
+      "x-medusa": v3Medusa(url, body, ts, deviceId, version, nowMs),
+      "x-tt-dt": "",
+    };
+    if (body !== null && body !== undefined) {
+      headers["Content-Type"] = "application/json; charset=UTF-8";
+      headers["x-vc-bdturing-sdk-version"] = "3.7.2.cn";
+      headers["x-ss-stub"] = bytesToHex(md5Bytes(body)).toUpperCase();
+    }
+    return { url, headers };
+  }
+  throw new Error("红果请求签名失败");
+}
+
+/* ------------------------------------------------------------------ 设备注册（加密报文） */
+
+function sha512Bytes(data) {
+  return copyBytes(host.sha512(data));
+}
+
+function pkcs7Pad(data) {
+  const pad = 16 - (data.length % 16);
+  const out = new Uint8Array(data.length + pad);
+  out.set(data);
+  out.fill(pad, data.length);
+  return out;
+}
+
+function pkcs7Unpad(data) {
+  if (data.length === 0) {
+    return data;
+  }
+  const pad = data[data.length - 1];
+  if (pad < 1 || pad > 16 || pad > data.length) {
+    return data;
+  }
+  return data.subarray(0, data.length - pad);
+}
+
+function deviceDerive(seed) {
+  const salt = hexToBytes(deviceKdfSaltHex);
+  return sha512Bytes(concatBytes(sha512Bytes(seed), salt));
+}
+
+function ttEncrypt(data) {
+  const seed = randomBytes(32);
+  const derived = deviceDerive(seed);
+  const plain = pkcs7Pad(concatBytes(sha512Bytes(data), data));
+  const encrypted = copyBytes(host.aesCbcEncrypt(derived.subarray(0, 16), derived.subarray(16, 32), plain));
+  return concatBytes([0x74, 0x63, 0x05, 0x10, 0, 0], seed, encrypted);
+}
+
+function ttDecrypt(packet) {
+  if (packet.length < 118 || packet[0] !== 0x74 || packet[1] !== 0x63) {
+    throw new Error("红果设备注册响应无效");
+  }
+  const seed = packet.subarray(6, 38);
+  const derived = deviceDerive(seed);
+  const plain = pkcs7Unpad(copyBytes(host.aesCbcDecrypt(derived.subarray(0, 16), derived.subarray(16, 32), packet.subarray(38))));
+  if (plain.length < 64) {
+    throw new Error("红果设备注册响应无效");
+  }
+  const digest = sha512Bytes(plain.subarray(64));
+  for (let index = 0; index < 64; index++) {
+    if (digest[index] !== plain[index]) {
+      throw new Error("红果设备注册响应校验失败");
+    }
+  }
+  return copyBytes(host.gunzip(plain.subarray(64)));
+}
+
+function passportEncrypt(plain, seed) {
+  const packed = copyBytes(host.gzip(plain));
+  if (packed.length >= 10) {
+    packed.set([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0], 0);
+  }
+  const derived = deviceDerive(seed);
+  const body = pkcs7Pad(concatBytes(sha512Bytes(packed), packed));
+  const encrypted = copyBytes(host.aesCbcEncrypt(derived.subarray(0, 16), derived.subarray(16, 32), body));
+  return concatBytes([0x74, 0x63, 0x05, 0x10, 0, 0], seed, encrypted);
+}
+
+function passportGorgon(query, body, ts, nonce) {
+  const queryMd5 = md5Bytes(utf8Bytes(query));
+  const bodyMd5 = body && body.length > 0 ? md5Bytes(body) : new Uint8Array(16);
+  const payload = new Uint8Array(20);
+  payload.set(queryMd5.subarray(0, 4), 0);
+  payload.set(bodyMd5.subarray(0, 4), 4);
+  payload.set(u32le(67503104), 12);
+  payload.set(u32be(ts), 16);
+
+  const key = [0x4a, 0x40, 0x16, (nonce >>> 8) & 255, 0x47, 0x6c, 1, nonce & 255];
+  const table = new Uint8Array(256);
+  for (let index = 0; index < 256; index++) {
+    table[index] = index;
+  }
+  let j = 0;
+  for (let index = 0; index < 256; index++) {
+    j = (j + table[index] + key[index % 8]) & 255;
+    table[index] = table[j];
+  }
+  j = 0;
+  const mixed = new Uint8Array(payload.length);
+  for (let index = 0; index < payload.length; index++) {
+    const slot = index + 1;
+    j = (j + table[slot]) & 255;
+    const y = table[j];
+    table[slot] = y;
+    mixed[index] = (payload[index] ^ table[(y + y) & 255]) & 255;
+  }
+  for (let index = 0; index < mixed.length; index++) {
+    const rotated = rotl8(mixed[index], 4);
+    const next = index + 1 < mixed.length ? mixed[index + 1] : mixed[0];
+    mixed[index] = ~(reverse8((next ^ rotated) & 255) ^ 20) & 255;
+  }
+  return bytesToHex(concatBytes([0x84, 4, nonce & 255, (nonce >>> 8) & 255, 0x40, 1], mixed));
+}
+
+function mainDeviceHeader(prev, nowMs) {
+  const cdid = prev && prev.cdid ? prev.cdid : uuidLike();
+  const openudid = prev && prev.openudid ? prev.openudid : uuidLike().replace(/-/g, "").slice(0, 16);
+  const clientudid = prev && prev.clientudid ? prev.clientudid : uuidLike();
+  const header = {
+    display_name: "红果免费短剧",
+    update_version_code: 71932,
+    manifest_version_code: 71932,
+    app_version_minor: "",
+    aid: 8662,
+    channel: "update_64",
+    package: "com.phoenix.read",
+    app_version: mainDeviceVersionName,
+    version_code: 71932,
+    sdk_version: "3.7.0-rc.34-fanqie-xiaoshuo",
+    sdk_target_version: 29,
+    git_hash: "3a88f4e",
+    os: "Android",
+    os_version: "16",
+    os_api: 36,
+    device_model: "25053RT47C",
+    device_brand: "Redmi",
+    device_manufacturer: "Xiaomi",
+    cpu_abi: "arm64-v8a",
+    release_build: "b5e187f",
+    density_dpi: 520,
+    display_density: "mdpi",
+    resolution: "1280x2772",
+    language: "zh",
+    timezone: 8,
+    access: "wifi",
+    not_request_sender: 0,
+    carrier: "CHINA MOBILE",
+    mcc_mnc: "46000",
+    rom: "eng.root.20231116.160340",
+    rom_version: "W528JS release-keys",
+    cdid,
+    sig_hash: "56a962410c494bbaf0b58dba20cae56f",
+    openudid,
+    clientudid,
+    ipv6_list: [],
+    region: "CN",
+    tz_name: "Asia/Shanghai",
+    tz_offset: 28800,
+    sim_region: "cn",
+    sim_serial_number: [],
+    oaid_may_support: false,
+    req_id: uuidLike(),
+    device_platform: "android",
+    custom: {
+      account_region_src: "fallback",
+      host_bit: 64,
+      account_region: "cn",
+      dragon_device_type: "phone",
+    },
+    pre_installed_channel: "",
+    apk_first_install_time: nowMs,
+    is_system_app: 0,
+    sdk_flavor: "china",
+    guest_mode: 0,
+  };
+  if (prev && prev.deviceId) {
+    header.device_id = prev.deviceId;
+    header.install_id = prev.installId;
+  }
+  return { header, cdid, openudid, clientudid };
+}
+
+function registerMainDevice(prev, nowMs) {
+  const built = mainDeviceHeader(prev, nowMs);
+  const payload = utf8Bytes(
+    JSON.stringify({ magic_tag: "ss_app_log", header: built.header, _gen_time: nowMs }),
+  );
+  const body = ttEncrypt(copyBytes(host.gzip(payload)));
+
+  let response;
+  try {
+    response = host.fetch({
+      method: "POST",
+      url: registerUrl,
+      headers: {
+        "User-Agent": appUserAgent,
+        "Content-Type": "application/octet-stream;tt-data=a",
+        "log-encode-type": "gzip",
+        "x-ss-dp": "8662",
+        "x-ss-req-ticket": String(nowMs),
+        "x-vc-bdturing-sdk-version": "4.0.3.cn",
+        lc: "101",
+        "sdk-version": "2",
+        "passport-sdk-version": "5051452",
+        "x-neptune": "-8|50:51:59:30:40:47:49:39",
+        "x-ss-stub": bytesToHex(md5Bytes(body)).toUpperCase(),
+      },
+      body,
+      limit: 256 * 1024,
+      timeoutMs: 20000,
+      followRedirects: true,
+      anyStatus: true,
+    });
+  } catch (error) {
+    throw new Error("红果设备注册失败：" + message(error));
+  }
+  if (response.status !== 200) {
+    throw new Error("红果设备注册 HTTP " + response.status);
+  }
+
+  let raw = typeof response.body === "string" ? utf8Bytes(response.body) : copyBytes(response.body);
+  if (raw.length > 6 && raw[0] === 0x74 && raw[1] === 0x63) {
+    raw = ttDecrypt(raw);
+  }
+  let result;
+  try {
+    result = parseJson(utf8Text(raw));
+  } catch (error) {
+    throw new Error("红果设备注册返回格式异常");
+  }
+  const deviceId = mapString(result, "device_id_str", "device_id");
+  const installId = mapString(result, "install_id_str", "install_id");
+  if (!numericPattern.test(deviceId) || !numericPattern.test(installId) || deviceId === "0" || installId === "0") {
+    throw new Error("红果设备注册未返回设备号");
+  }
+  activateDevice(deviceId, installId, "update_64", 71932, mainDeviceVersionName, appUserAgent);
+  return {
+    deviceId,
+    installId,
+    cdid: built.cdid,
+    openudid: built.openudid,
+    clientudid: built.clientudid,
+    egdi: mapString(result, "klink_egdi", "egdi"),
+  };
+}
+
+function activateDevice(deviceId, installId, channel, versionCode, versionName, userAgent) {
+  const url =
+    registerBaseUrl +
+    "/service/2/app_alert_check/?aid=8662&app_name=novelread&channel=" +
+    encodeURIComponent(channel) +
+    "&device_id=" +
+    encodeURIComponent(deviceId) +
+    "&iid=" +
+    encodeURIComponent(installId) +
+    "&device_platform=android&os=android&version_code=" +
+    versionCode +
+    "&version_name=" +
+    encodeURIComponent(versionName) +
+    "&_rticket=" +
+    Date.now();
+  try {
+    host.fetch({
+      method: "GET",
+      url,
+      headers: { "User-Agent": userAgent },
+      limit: 16 * 1024,
+      timeoutMs: 8000,
+      followRedirects: true,
+      anyStatus: true,
+    });
+  } catch (error) {
+    /* 激活失败不影响注册结果 */
+  }
+}
+
+function registerPlayDevice(nowMs) {
+  const cdid = uuidLike();
+  const clientudid = uuidLike();
+  const openudid = uuidLike().replace(/-/g, "").slice(0, 16);
+  const header = {
+    aid: 8662,
+    access: "wifi",
+    app_version: "7.3.9.32",
+    app_version_minor: "7.3.9.32",
+    channel: "xiaomi_8662_64",
+    device_brand: "Xiaomi",
+    device_manufacturer: "Xiaomi",
+    device_model: "23127PN0CC",
+    device_category: "phone",
+    device_platform: "android",
+    os: "Android",
+    os_api: 34,
+    os_version: "14",
+    density_dpi: 460,
+    display_density: "xxxhdpi",
+    resolution: "2670x1200",
+    language: "zh",
+    timezone: 8,
+    tz_name: "Asia/Shanghai",
+    tz_offset: 28800,
+    region: "CN",
+    package: "com.phoenix.read",
+    version_code: 73932,
+    manifest_version_code: 73932,
+    update_version_code: 73932,
+    apk_first_install_time: nowMs,
+    cdid,
+    clientudid,
+    openudid,
+    cpu_abi: "arm64-v8a",
+    display_name: "红果免费短剧",
+    sdk_version: "3.7.2",
+    sdk_target_version: 29,
+    sdk_flavor: "china",
+    guest_mode: 0,
+    is_system_app: 0,
+    not_request_sender: 0,
+    oaid_may_support: true,
+    ipv6_list: [],
+    sim_serial_number: [],
+    device_id: "0",
+    install_id: "0",
+    req_id: clientudid,
+    oaid: {
+      req_id: cdid,
+      hw_id_version_code: "0",
+      take_ms: "6",
+      is_track_limited: "false",
+      query_times: "1",
+      id: cdid,
+      time: String(nowMs - 200),
+    },
+    custom: { is_android_fold: 0, filter_warn: 0, web_ua: "", is_android_pad: 0, client_ipv4: "" },
+  };
+  const payload = utf8Bytes(
+    JSON.stringify({ magic_tag: "ss_app_log", header, _gen_time: nowMs }),
+  );
+  const seed = randomBytes(32);
+  const body = passportEncrypt(payload, seed);
+
+  const ts = Math.floor(nowMs / 1000) >>> 0;
+  const params = [
+    { key: "channel", value: "xiaomi_8662_64" },
+    { key: "cdid", value: cdid },
+    { key: "openudid", value: openudid },
+    { key: "version_code", value: "73932" },
+    { key: "version_name", value: "7.3.9.32" },
+    { key: "device_platform", value: "android" },
+    { key: "os", value: "android" },
+    { key: "ssmix", value: "a" },
+    { key: "device_type", value: "23127PN0CC" },
+    { key: "device_brand", value: "Xiaomi" },
+    { key: "language", value: "zh" },
+    { key: "os_api", value: "34" },
+    { key: "os_version", value: "14" },
+    { key: "manifest_version_code", value: "73932" },
+    { key: "resolution", value: "1200*2670" },
+    { key: "dpi", value: "460" },
+    { key: "update_version_code", value: "73932" },
+    { key: "host_abi", value: "arm64-v8a" },
+    { key: "dragon_device_type", value: "phone" },
+    { key: "pv_player", value: "73932" },
+    { key: "compliance_status", value: "0" },
+    { key: "need_personal_recommend", value: "1" },
+    { key: "player_so_load", value: "1" },
+    { key: "is_android_pad_screen", value: "0" },
+    { key: "tt_data", value: "a" },
+    { key: "ts", value: String(ts) },
+    { key: "_rticket", value: String(nowMs) },
+    { key: "package", value: "com.phoenix.read" },
+  ];
+  params.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+  const query = v3EncodeParams(params);
+  const nonce = readU32le(randomBytes(4), 0) & 0xffff;
+
+  let response;
+  try {
+    response = host.fetch({
+      method: "POST",
+      url: playRegisterUrl + "?" + query,
+      headers: {
+        "User-Agent": playRegisterUserAgent,
+        "Content-Type": "application/octet-stream;tt-data=a",
+        Accept: "application/json; charset=utf-8,application/x-protobuf",
+        "Content-Encoding": "gzip",
+        "X-Tt-Request-Tag": "t=0;n=1",
+        "Log-Encode-Type": "gzip",
+        Lc: "102",
+        "Sdk-Version": "2",
+        "Passport-Sdk-Version": "60755",
+        "Passport-Sdk-Settings": "device_transfer_s_0,device_transfer_ab_1",
+        "X-SS-DP": "8662",
+        "X-Vc-Bdturing-Sdk-Version": "4.0.3.cn",
+        "X-Tt-Store-Region": "cn",
+        "X-Tt-Store-Region-Src": "did",
+        "X-Khronos": String(ts),
+        "X-Argus": base64Encode(u32le(ts)),
+        "X-SS-Req-Ticket": String(nowMs),
+        "X-SS-STUB": bytesToHex(md5Bytes(body)),
+        "X-Gorgon": passportGorgon(query, body, ts, nonce),
+      },
+      body,
+      limit: 256 * 1024,
+      timeoutMs: 20000,
+      followRedirects: true,
+      anyStatus: true,
+    });
+  } catch (error) {
+    throw new Error("红果播放设备注册失败：" + message(error));
+  }
+  if (response.status !== 200) {
+    throw new Error("红果播放设备注册 HTTP " + response.status);
+  }
+
+  let raw = typeof response.body === "string" ? utf8Bytes(response.body) : copyBytes(response.body);
+  if (raw.length > 6 && raw[0] === 0x74 && raw[1] === 0x63) {
+    raw = ttDecrypt(raw);
+  }
+  let result;
+  try {
+    result = parseJson(utf8Text(raw));
+  } catch (error) {
+    throw new Error("红果播放设备注册返回格式异常");
+  }
+  const deviceId = mapString(result, "device_id_str", "device_id");
+  const installId = mapString(result, "install_id_str", "install_id");
+  if (!numericPattern.test(deviceId) || !numericPattern.test(installId) || deviceId === "0" || installId === "0") {
+    throw new Error("红果播放设备注册未返回设备号");
+  }
+  activateDevice(deviceId, installId, "xiaomi_8662_64", 73932, "7.3.9.32", playRegisterUserAgent);
+  return {
+    deviceId,
+    installId,
+    cdid,
+    openudid,
+    egdi: mapString(result, "klink_egdi", "egdi"),
+  };
 }
 
 /* ------------------------------------------------------------------ 设备 */
 
-function appQuery(deviceId, installId) {
-  const values = {
-    aid: "8662",
-    app_name: "novelread",
-    version_code: "74332",
-    version_name: "7.4.3.32",
-    manifest_version_code: "74332",
-    update_version_code: "74332",
-    channel: "update_64",
-    device_platform: "android",
-    os: "android",
-    ssmix: "a",
-    device_type: "25053RT47C",
-    device_brand: "Redmi",
-    language: "zh",
-    os_api: "36",
-    os_version: "16",
-    resolution: "1280*2772",
-    dpi: "520",
-    ac: "wifi",
-  };
-  if (deviceId !== "") {
-    values.device_id = deviceId;
+function appQuery(state) {
+  const params = [
+    { key: "aid", value: "8662" },
+    { key: "app_name", value: "novelread" },
+    { key: "device_platform", value: "android" },
+    { key: "device_type", value: "25053RT47C" },
+    { key: "device_brand", value: "Redmi" },
+    { key: "channel", value: "update_64" },
+    { key: "version_code", value: mainDeviceVersionCode },
+    { key: "version_name", value: mainDeviceVersionName },
+    { key: "manifest_version_code", value: mainDeviceVersionCode },
+    { key: "update_version_code", value: mainDeviceVersionCode },
+    { key: "pv_player", value: mainDeviceVersionCode },
+    { key: "os", value: "android" },
+    { key: "os_version", value: "16" },
+    { key: "os_api", value: "36" },
+    { key: "ac", value: "wifi" },
+    { key: "language", value: "zh" },
+    { key: "resolution", value: "1280*2772" },
+    { key: "dpi", value: "520" },
+    { key: "host_abi", value: "arm64-v8a" },
+    { key: "ssmix", value: "a" },
+    { key: "dragon_device_type", value: "phone" },
+    { key: "compliance_status", value: "0" },
+    { key: "need_personal_recommend", value: "1" },
+    { key: "player_so_load", value: "1" },
+    { key: "is_android_pad_screen", value: "0" },
+    { key: "device_id", value: state.deviceId },
+    { key: "iid", value: state.installId },
+  ];
+  if (state.cdid) {
+    params.push({ key: "cdid", value: state.cdid });
   }
-  if (installId !== "") {
-    values.iid = installId;
+  if (state.openudid) {
+    params.push({ key: "openudid", value: state.openudid });
   }
-  return values;
+  if (state.clientudid) {
+    params.push({ key: "clientudid", value: state.clientudid });
+  }
+  return params;
+}
+
+function playerQuery(state) {
+  const params = [
+    { key: "device_platform", value: "android" },
+    { key: "os", value: "android" },
+    { key: "ssmix", value: "a" },
+    { key: "_rticket", value: "0" },
+    { key: "cdid", value: state.cdid || state.deviceId },
+    { key: "channel", value: "vivo_8662_64" },
+    { key: "aid", value: "8662" },
+    { key: "app_name", value: "novelread" },
+    { key: "version_code", value: "74332" },
+    { key: "version_name", value: "7.4.3.32" },
+    { key: "manifest_version_code", value: "74332" },
+    { key: "update_version_code", value: "74332" },
+    { key: "resolution", value: "1920*1080" },
+    { key: "dpi", value: "280" },
+    { key: "device_type", value: "PGT-AN10" },
+    { key: "device_brand", value: "HONOR" },
+    { key: "language", value: "zh" },
+    { key: "os_api", value: "31" },
+    { key: "os_version", value: "12" },
+    { key: "ac", value: "wifi" },
+    { key: "host_abi", value: "arm64-v8a" },
+    { key: "dragon_device_type", value: "phone" },
+    { key: "pv_player", value: "74332" },
+    { key: "compliance_status", value: "0" },
+    { key: "need_personal_recommend", value: "1" },
+    { key: "player_so_load", value: "1" },
+    { key: "is_android_pad_screen", value: "0" },
+    { key: "rom_version", value: "V417IR+release-keys" },
+    { key: "iid", value: state.installId },
+    { key: "device_id", value: state.deviceId },
+  ];
+  if (state.egdi) {
+    params.push({ key: "klink_egdi", value: state.egdi });
+  }
+  return params;
 }
 
 function ensureDevice(helper, rejected) {
@@ -1107,181 +1967,138 @@ function ensureDevice(helper, rejected) {
   if (Date.now() < registerPausedUntil) {
     return new Error("红果设备注册暂不可用：" + message(registerPauseError));
   }
-  const [deviceId, installId] = registerDevice();
-  if (helper) {
-    state.helperDeviceId = deviceId;
-    state.helperInstallId = installId;
-    state.helperRegistered = true;
-  } else {
-    state.deviceId = deviceId;
-    state.installId = installId;
+  try {
+    const prev =
+      state.deviceId !== "" && numericPattern.test(state.deviceId)
+        ? {
+            deviceId: state.deviceId,
+            installId: state.installId,
+            cdid: state.cdid,
+            openudid: state.openudid,
+            clientudid: state.clientudid,
+          }
+        : null;
+    const device = registerMainDevice(prev, Date.now());
+    state.deviceId = device.deviceId;
+    state.installId = device.installId;
+    state.cdid = device.cdid;
+    state.openudid = device.openudid;
+    state.clientudid = device.clientudid;
+    state.egdi = device.egdi;
     state.registered = true;
-  }
-  saveState();
-  return null;
-}
-
-function registerDevice() {
-  const header = {
-    display_name: "红果免费短剧",
-    aid: 8662,
-    app_version: "7.4.3.32",
-    version_code: 74332,
-    manifest_version_code: 74332,
-    update_version_code: 74332,
-    channel: "update_64",
-    package: "com.phoenix.read",
-    app_language: "zh",
-    os: "Android",
-    os_version: "16",
-    os_api: 36,
-    device_model: "25053RT47C",
-    device_brand: "Redmi",
-    device_manufacturer: "Xiaomi",
-    cpu_abi: "arm64-v8a",
-    density_dpi: 520,
-    display_density: "xxhdpi",
-    resolution: "2772x1280",
-    language: "zh",
-    timezone: 8,
-    access: "wifi",
-    openudid: randomHex(8),
-    clientudid: uuidLike(),
-    cdid: uuidLike(),
-    region: "CN",
-    tz_name: "Asia/Shanghai",
-    tz_offset: 28800,
-    sim_region: "cn",
-    device_platform: "android",
-    not_request_sender: 0,
-    is_system_app: 0,
-    sdk_flavor: "china",
-    rom: "OS2.0",
-    rom_version: "BP2A.250605.031.A3",
-  };
-  const body = utf8Bytes(JSON.stringify({ magic_tag: "ss_app_log", header, _gen_time: Date.now() }));
-  const query = appQuery("", "");
-  query.req_id = uuidLike();
-  query._rticket = String(Date.now());
-
-  let response;
-  try {
-    response = host.fetch({
-      method: "POST",
-      url: registerUrl + "?" + queryString(query),
-      headers: {
-        "User-Agent": appUserAgent,
-        Accept: "application/json",
-        "Content-Type": "application/json; charset=utf-8",
-      },
-      body,
-      limit: 64 * 1024,
-      timeoutMs: 20000,
-      followRedirects: true,
-      anyStatus: true,
-    });
-  } catch (error) {
-    throw new Error("红果设备注册失败：" + message(error));
-  }
-
-  if (response.status !== 200) {
-    registerPausedUntil = Date.now() + registerPauseMs;
-    registerPauseError = new Error("红果设备注册 HTTP " + response.status);
-    throw registerPauseError;
-  }
-
-  let result;
-  try {
-    result = parseJson(typeof response.body === "string" ? response.body : utf8Text(response.body));
+    if (helper) {
+      state.helperDeviceId = device.deviceId;
+      state.helperInstallId = device.installId;
+      state.helperRegistered = true;
+    }
+    saveState();
+    return null;
   } catch (error) {
     registerPausedUntil = Date.now() + registerPauseMs;
-    registerPauseError = new Error("红果设备注册返回格式异常");
-    throw registerPauseError;
+    registerPauseError = error;
+    return new Error("红果设备注册暂不可用：" + message(error));
   }
-
-  const deviceId = mapString(result, "device_id_str", "device_id");
-  const installId = mapString(result, "install_id_str", "install_id");
-  if (!numericPattern.test(deviceId) || !numericPattern.test(installId) || deviceId === "0" || installId === "0") {
-    registerPausedUntil = Date.now() + registerPauseMs;
-    registerPauseError = new Error("红果设备注册未返回设备号");
-    throw registerPauseError;
-  }
-  return [deviceId, installId];
 }
 
-/* ------------------------------------------------------------------ App 请求 */
-
-function appRequest(method, path, extra, payload, options) {
-  const opts = options || {};
-  const comment = opts.comment === true;
-  const helper = opts.helper === true;
-  const signed = !comment && path !== paths.bookmallTab;
-
-  let registerError = null;
-  if (signed) {
-    registerError = ensureDevice(helper, "");
-  }
-
+function ensurePlayDevice(rejected) {
   const state = loadState();
-  let [deviceId, installId] = deviceOf(state, helper);
-  if (helper && (deviceId === "" || !signed)) {
-    throw new Error("红果辅助设备不可用");
+  if (state.playRegistered && (rejected === "" || rejected !== state.playDeviceId)) {
+    return null;
   }
+  try {
+    const device = registerPlayDevice(Date.now());
+    state.playDeviceId = device.deviceId;
+    state.playInstallId = device.installId;
+    state.playCdid = device.cdid;
+    state.playOpenudid = device.openudid;
+    state.playEgdi = device.egdi;
+    state.playRegistered = true;
+    saveState();
+    return null;
+  } catch (error) {
+    return new Error("红果播放设备注册暂不可用：" + message(error));
+  }
+}
 
-  const query = appQuery(deviceId, installId);
+function applyExtraParams(params, extra) {
   if (extra && typeof extra === "object") {
     for (const key of Object.keys(extra)) {
       if (extra[key] !== undefined && extra[key] !== null) {
-        query[key] = String(extra[key]);
+        v3SetParam(params, key, String(extra[key]));
       }
     }
   }
+  return params;
+}
 
-  let body = null;
-  if (payload !== null && payload !== undefined) {
-    body = utf8Bytes(JSON.stringify(payload));
+function appRequest(method, path, extra, payload, options) {
+  const opts = options || {};
+  const unsigned = opts.unsigned === true;
+  const player = opts.player === true;
+  const helper = opts.helper === true;
+
+  let registerError = null;
+  if (!unsigned) {
+    registerError = ensureDevice(helper, "");
   }
 
+  const body = payload === null || payload === undefined ? null : utf8Bytes(JSON.stringify(payload));
   const attempts = Math.min(Math.max(host.retries(), 1), 3);
   let lastError = null;
   let rotations = 0;
-  let sameDeviceAttempts = 0;
 
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) {
-      host.sleep(attempt * 1000);
+      host.sleep(attempt * 800);
     }
     const nowMs = Date.now();
-    query._rticket = String(nowMs);
-    const encodedQuery = queryString(query);
+    const base = appBaseUrls[attempt % appBaseUrls.length];
+    const state = loadState();
 
-    const headers = {
-      "User-Agent": appUserAgent,
-      Accept: "application/json",
-      "X-XS-From-Web": "0",
-      "Sdk-Version": "2",
-    };
-    if (payload !== null && payload !== undefined) {
-      headers["Content-Type"] = "application/json; charset=utf-8";
-    }
-    let nonce = null;
-    if (comment) {
-      nonce = randomBytes(11);
-      headers["Comment-Source"] = "601";
-      headers["Server-Channel"] = "1000";
-    }
-
-    if (comment) {
-      Object.assign(headers, commentHeaders(encodedQuery, nonce, nowMs));
-    } else if (signed) {
-      Object.assign(headers, signPlayerRequest(path, encodedQuery, body, nowMs));
+    let requestUrl;
+    let headers;
+    if (unsigned) {
+      const params = applyExtraParams(appQuery(state), extra);
+      requestUrl = base + path + "?" + v3EncodeParams(params);
+      headers = {
+        "User-Agent": contentUserAgent,
+        Accept: "application/json; charset=utf-8",
+        "x-ss-req-ticket": String(nowMs),
+        "sdk-version": "2",
+      };
+      if (body !== null) {
+        headers["Content-Type"] = "application/json; charset=utf-8";
+        headers["X-SS-STUB"] = bytesToHex(md5Bytes(body)).toUpperCase();
+      }
+    } else if (player) {
+      const params = applyExtraParams(playerQuery(state), extra);
+      const signedRequest = v5SignPlayback(base + path, params, body, nowMs);
+      requestUrl = signedRequest.url;
+      headers = Object.assign(
+        {
+          "User-Agent": playUserAgent,
+          Accept: "application/json",
+        },
+        signedRequest.headers,
+      );
+    } else {
+      const params = applyExtraParams(appQuery(state), extra);
+      let version = mainDeviceVersionName;
+      for (const param of params) {
+        if (param.key === "version_name") {
+          version = param.value;
+        }
+      }
+      const signedRequest = signV3(base + path, params, body, state.deviceId, version, nowMs);
+      requestUrl = signedRequest.url;
+      headers = signedRequest.headers;
     }
 
     let response;
     try {
       response = host.fetch({
         method,
-        url: appBaseUrl + path + "?" + encodedQuery,
+        url: requestUrl,
         headers,
         body: body === null ? undefined : body,
         limit: 8 * 1024 * 1024,
@@ -1306,26 +2123,13 @@ function appRequest(method, path, extra, payload, options) {
 
     if (text === "") {
       lastError = new Error("红果 App 接口未返回有效数据");
-      if (signed) {
-        // 刚注册的设备号会被服务端冷启动：先用同一设备号重试一次，再换设备。
-        if (sameDeviceAttempts < 1) {
-          sameDeviceAttempts++;
-          host.sleep(800);
-          attempt--;
+      if (!unsigned && rotations < 1) {
+        const rotateError = ensureDevice(helper, state.deviceId);
+        if (rotateError === null) {
+          rotations++;
           continue;
         }
-        if (rotations < deviceRotations) {
-          registerError = ensureDevice(helper, deviceId);
-          if (registerError === null) {
-            rotations++;
-            sameDeviceAttempts = 0;
-            [deviceId, installId] = deviceOf(loadState(), helper);
-            query.device_id = deviceId;
-            query.iid = installId;
-            attempt--;
-            continue;
-          }
-        }
+        registerError = rotateError;
       }
       if (registerError !== null) {
         lastError = new Error("红果 App 接口未返回有效数据（设备注册失败：" + message(registerError) + "）");
@@ -1342,8 +2146,11 @@ function appRequest(method, path, extra, payload, options) {
     if (!isRecord(result)) {
       throw new Error("红果 App 接口返回格式异常");
     }
-    const code = firstNonEmpty(mapString(result, "code", "Code", "status_code"), mapString(nestedMap(result, "BaseResp"), "StatusCode"));
-    if (code !== "" && code !== "0") {
+    const code = firstNonEmpty(
+      mapString(result, "code", "Code", "status_code"),
+      mapString(nestedMap(result, "BaseResp"), "StatusCode"),
+    );
+    if (code !== "" && code !== "0" && code !== "101116") {
       throw new Error("红果 App 接口暂不可用（" + truncate(code, 20) + "）");
     }
     return result;
@@ -1351,73 +2158,6 @@ function appRequest(method, path, extra, payload, options) {
 
   throw lastError === null ? new Error("红果 App 接口暂不可用") : lastError;
 }
-
-function commentHeaders(query, nonce, nowMs) {
-  const stamp = Math.floor(nowMs / 1000) >>> 0;
-  const head2 = ((nonce[0] % 7) + 1) << 5;
-  const head3 = 0xe0 | (nonce[1] & 15);
-  const seed = new Uint8Array(20);
-  const hash = md5Bytes(query);
-  seed.set(hash.subarray(0, 4), 0);
-  seed.set([0, 1, 7, 4], 12);
-  seed.set(u32be(stamp), 16);
-  const key = [0x4a, 0, 0x16, head3, 0x47, 0x6c, 0, head2];
-  const box = new Uint8Array(256);
-  for (let index = 0; index < 256; index++) {
-    box[index] = index;
-  }
-  let j = 0;
-  for (let index = 0; index < 256; index++) {
-    j = (j + box[index] + key[index % 8]) & 255;
-    box[index] = box[j];
-  }
-  j = 0;
-  for (let offset = 0; offset < seed.length; offset++) {
-    const i = (offset + 1) & 255;
-    j = (j + box[i]) & 255;
-    box[i] = box[j];
-    seed[offset] = (seed[offset] ^ box[(box[i] + box[j]) & 255]) & 255;
-  }
-  for (let index = 0; index < seed.length; index++) {
-    seed[index] = (reverse8((rotl8(seed[index], 4) ^ seed[(index + 1) % seed.length]) & 255) ^ 0xeb) & 255;
-  }
-  const keyBytes = hexToBytes(commentSignKeyHex);
-  const bodyHash = sm3(new Uint8Array(16));
-  const queryHash = sm3(utf8Bytes(query));
-
-  let message = [];
-  message = appendVarint(message, 1, 0x20200929 * 2);
-  message = appendVarint(message, 2, 2);
-  message = appendVarint(message, 3, readU32le(nonce, 6));
-  message = appendBytesField(message, 4, utf8Bytes("3019"));
-  message = appendBytesField(message, 6, utf8Bytes("1611921764"));
-  message = appendBytesField(message, 7, utf8Bytes("6.8.1.32"));
-  message = appendBytesField(message, 8, utf8Bytes("v04.07.01-ml-android"));
-  message = appendVarint(message, 9, 135135744);
-  message = appendBytesField(message, 10, new Uint8Array(8));
-  message = appendVarint(message, 12, stamp * 2);
-  message = appendBytesField(message, 13, bodyHash.subarray(0, 6));
-  message = appendBytesField(message, 14, queryHash.subarray(0, 6));
-  let nestedCounters = [8, 2 + (nonce[10] % 49) * 2];
-  for (const field of [2, 3, 4]) {
-    appendUvarint(nestedCounters, field * 8);
-    appendUvarint(nestedCounters, 1388734);
-  }
-  message = appendBytesField(message, 15, nestedCounters);
-  message = appendBytesField(message, 20, utf8Bytes("none"));
-  message = appendVarint(message, 21, 738);
-
-  return {
-    "X-Gorgon": bytesToHex(concatBytes([0x84, 4, head2, head3, 0, 0], seed)),
-    "X-Khronos": String(stamp),
-    "X-SS-Req-Ticket": String(nowMs),
-    "X-SS-STUB": "",
-    "X-Argus": argusSeal(new Uint8Array(message), keyBytes),
-    "X-Ladon": ladonSeal(stamp + "-1611921764-3019", aidFromQuery(query), nonce.subarray(2, 6)),
-  };
-}
-
-/* ------------------------------------------------------------------ V5 常量与算法 */
 
 const v5MagicHex = "2d4b4fca49750d433fb5ae2c226dcc56";
 const v5KeyHex = "b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d";
@@ -1549,10 +2289,6 @@ function v5Hash(queryHash, bodyMd5, ts) {
     }
   }
   return concatBytes(folded, u32le((((check | 4) ^ 0x1000000) | 0x20) >>> 0));
-}
-
-function v5AppendUvarint(out, value) {
-  return appendUvarint(out, value);
 }
 
 function v5Proto(fields) {
@@ -2278,10 +3014,6 @@ function mergeDrama(base, extra) {
 
 /* ------------------------------------------------------------------ App 目录 */
 
-function feedKeyOf(category, key) {
-  return category === "" ? key : "category:" + key;
-}
-
 function cursorOf(name) {
   const state = loadState();
   if (!state.feeds[name]) {
@@ -2295,282 +3027,6 @@ function saveCursor(name, cursor) {
   state.feeds[name] = cursor;
   saveState();
 }
-
-function fetchAppCatalogCategory(category, now) {
-  let list = genres;
-  if (category !== "") {
-    list = genres.filter((genre) => genre.key === category);
-    if (list.length === 0) {
-      throw new Error("红果分类无效");
-    }
-  }
-
-  const context = host.catalogContext() || {};
-  const more = context.more === true;
-  const background = context.background === true;
-
-  let pageLimit = Math.min(Math.max(host.maxPages(), 1), 200);
-  const headLimit = Math.min(pageLimit, 3);
-  if (!background) {
-    pageLimit = Math.min(pageLimit, Math.max(1, Math.floor(3 / list.length)));
-  }
-  const roundLimit = Math.max(pageLimit, headLimit);
-
-  const scans = list.map((genre) => {
-    const cursor = cursorOf(feedKeyOf(category, genre.key));
-    const scan = { genre, cursor, tail: cursor, head: false, done: false, pages: 0 };
-    if (!more && cursor.initialized) {
-      scan.head = true;
-      scan.tail = cursor;
-    } else {
-      scan.done = cursor.exhausted;
-    }
-    return scan;
-  });
-
-  const seen = new Map();
-  const dramas = [];
-  const failures = [];
-
-  for (let round = 0; round < roundLimit; round++) {
-    let active = false;
-    for (const scan of scans) {
-      if (scan.done || (!scan.head && scan.pages >= pageLimit)) {
-        continue;
-      }
-      active = true;
-      let cursor = Object.assign({}, scan.cursor);
-      const age = now - cursor.updatedAt;
-      if (!(age >= 0 && age <= sessionTtlMs)) {
-        cursor.sessionId = "";
-      }
-      const payload = {
-        req_scene: scan.genre.scene,
-        offset: cursor.offset,
-        limit: 54,
-        req_type: "only_content",
-        need_selector_panel: false,
-        client_req_type: cursor.offset > 0 ? 2 : 3,
-        session_id: cursor.sessionId,
-        filter_ids: "",
-        select_items: {
-          genre: [scan.genre.key],
-          sort: ["online_time"],
-          gender: [],
-          category_dim_theme: [],
-          category_dim_role: [],
-          category_dim_epoch: [],
-          online_time: [],
-          creation_status: [],
-        },
-      };
-
-      let items = null;
-      let nextCursor = cursor;
-      let pageError = null;
-      let newItems = 0;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const result = appRequest("POST", paths.landpage, null, payload);
-          const page = parseCatalogPage(result, cursor, scan.genre.name);
-          items = page.items;
-          nextCursor = page.cursor;
-          pageError = null;
-        } catch (error) {
-          items = [];
-          pageError = error;
-        }
-        newItems = 0;
-        for (const drama of items || []) {
-          if (!host.isKnown(drama.id)) {
-            newItems++;
-          }
-          if (seen.has(drama.id)) {
-            dramas[seen.get(drama.id)] = mergeDrama(drama, dramas[seen.get(drama.id)]);
-          } else {
-            seen.set(drama.id, dramas.length);
-            dramas.push(drama);
-          }
-        }
-        if (pageError === null) {
-          break;
-        }
-        try {
-          host.reportProgress(items || []);
-        } catch (error) {
-          /* 进度上报失败不影响目录 */
-        }
-        if (attempt > 0 || cursor.sessionId === "") {
-          break;
-        }
-        payload.session_id = "";
-      }
-
-      if (pageError !== null) {
-        failures.push(scan.genre.name + ": " + message(pageError));
-        scan.done = true;
-        continue;
-      }
-
-      cursor = nextCursor;
-      scan.pages++;
-      scan.cursor = cursor;
-      scan.done = cursor.exhausted;
-      let checkpoint = cursor;
-      if (scan.head && newItems === 0 && !cursor.exhausted) {
-        scan.done = true;
-        if (scan.tail.exhausted || scan.tail.offset >= cursor.offset) {
-          checkpoint = scan.tail;
-        }
-      }
-      if (scan.head && (scan.done || scan.pages >= headLimit)) {
-        scan.done = true;
-      }
-      saveCursor(feedKeyOf(category, scan.genre.key), checkpoint);
-      try {
-        host.reportProgress(items || []);
-      } catch (error) {
-        /* 进度上报失败不影响目录 */
-      }
-    }
-    if (!active) {
-      break;
-    }
-  }
-
-  dramas.sort((left, right) => (displayTitle(left) < displayTitle(right) ? -1 : displayTitle(left) > displayTitle(right) ? 1 : 0));
-  return { items: dramas, errors: failures };
-}
-
-function parseCatalogPage(result, cursor, category) {
-  const data = nestedMap(result, "data");
-  const rows = data === null ? null : data.video_data;
-  if (!Array.isArray(rows)) {
-    throw new Error("App 分类数据格式异常");
-  }
-  const items = [];
-  const ids = [];
-  const seen = new Set();
-  for (const row of rows) {
-    const drama = dramaFromAny(row, category, Date.now());
-    if (drama !== null) {
-      items.push(drama);
-      if (!seen.has(drama.id)) {
-        seen.add(drama.id);
-        ids.push(drama.id);
-      }
-    }
-  }
-  if (rows.length > 0 && items.length === 0) {
-    throw new Error("App 分类未返回可识别的剧集");
-  }
-  const nextValue = parseInteger(mapString(data, "next_offset"));
-  const hasMore = data.has_more === true;
-  if (typeof data.has_more !== "boolean" || (hasMore && Number.isNaN(nextValue))) {
-    throw new Error("App 分页标记无效，已保留上次位置");
-  }
-  let next = Number.isNaN(nextValue) ? cursor.offset + rows.length : nextValue;
-  let lastId = "";
-  let signature = "";
-  if (items.length > 0) {
-    lastId = items[items.length - 1].id;
-    ids.sort();
-    signature = bytesToHex(host.sha256(utf8Bytes(ids.join("\n"))));
-  }
-  if (hasMore && (items.length === 0 || next <= cursor.offset || next > 1000000 || signature === cursor.pageSignature)) {
-    throw new Error("App 分页未前进，已保留上次位置");
-  }
-  if (!hasMore && (next < cursor.offset || next > 1000000)) {
-    next = cursor.offset;
-  }
-  const session = mapString(data, "session_id");
-  if (session.length > 4096 || /[\r\n\u0000]/.test(session)) {
-    throw new Error("App 分页会话无效，已保留上次位置");
-  }
-  return {
-    items,
-    cursor: {
-      offset: next,
-      sessionId: session,
-      lastId,
-      pageSignature: signature,
-      initialized: true,
-      exhausted: !hasMore,
-      updatedAt: Date.now(),
-    },
-  };
-}
-
-function catalogHasMore(state) {
-  return genres.some((genre) => {
-    const cursor = state && state.feeds ? state.feeds[genre.key] : null;
-    return !(cursor && cursor.exhausted);
-  });
-}
-
-/* ------------------------------------------------------------------ 网页目录 */
-
-const webRoutes = [
-  { path: "real-drama", name: "真人剧" },
-  { path: "comic-drama", name: "漫剧" },
-  { path: "ai-drama", name: "AI剧" },
-  { path: "comic", name: "动漫" },
-];
-
-function fetchWebCategoryPage(route, category, now) {
-  const body = fetchProviderText(siteBaseUrl + "/category/" + route, siteBaseUrl + "/");
-  const page = routerLoaderMap(parseRouterData(body), "category_page", "category_$");
-  if (page === null || page.isSuccess === false) {
-    throw new Error("红果分类数据不可用，可能是页面结构或访问权限变化");
-  }
-  const out = [];
-  for (const item of anyList(page.recommendList)) {
-    const drama = dramaFromAny(item, category, now);
-    if (drama !== null) {
-      out.push(drama);
-    }
-  }
-  const pages = parseInteger(mapString(nestedMap(page, "pagination"), "totalPages"));
-  return { items: out, totalPages: Number.isNaN(pages) ? 0 : pages };
-}
-
-function fetchWebDramas(now) {
-  const seen = new Set();
-  const out = [];
-  const failures = [];
-  for (const route of webRoutes) {
-    let pages = Math.max(host.maxPages(), 1);
-    const routeSeen = new Set();
-    try {
-      for (let page = 1; page <= pages; page++) {
-        const result = fetchWebCategoryPage(route.path + "?page=" + page, route.name, now);
-        if (result.totalPages > pages) {
-          pages = Math.min(result.totalPages, 500);
-        }
-        let added = 0;
-        for (const drama of result.items) {
-          if (!routeSeen.has(drama.id)) {
-            routeSeen.add(drama.id);
-            added++;
-            if (!seen.has(drama.id)) {
-              seen.add(drama.id);
-              out.push(drama);
-            }
-          }
-        }
-        if (added === 0 || result.items.length < 24) {
-          break;
-        }
-      }
-    } catch (error) {
-      failures.push(route.name + ": " + message(error));
-    }
-  }
-  out.sort((left, right) => (displayTitle(left) < displayTitle(right) ? -1 : displayTitle(left) > displayTitle(right) ? 1 : 0));
-  return { items: out, errors: failures };
-}
-
-/* ------------------------------------------------------------------ 详情 */
 
 function fetchWebChapters(sourceID) {
   const body = fetchProviderText(siteBaseUrl + "/detail?series_id=" + queryEscape(sourceID), siteBaseUrl + "/");
@@ -2607,6 +3063,21 @@ function chapterIndexOf(chapter, fallback) {
   return Number.isNaN(number) || number <= 0 ? fallback : number;
 }
 
+function detailPayload(seriesID) {
+  return {
+    series_id: String(seriesID),
+    biz_param: {
+      caller_scene: "single_col",
+      detail_page_version: 0,
+      from_video_id: "",
+      need_all_video_definition: false,
+      need_mp4_align: false,
+      source: 4,
+      video_id_type: 1,
+    },
+  };
+}
+
 function appDetail(seriesID, now) {
   if (!numericPattern.test(seriesID)) {
     throw new Error("红果剧集 ID 无效");
@@ -2615,7 +3086,7 @@ function appDetail(seriesID, now) {
   if (cached && now < cached.expiresAt) {
     return cached;
   }
-  const result = appRequest("POST", paths.videoDetail, null, { series_id: seriesID });
+  const result = appRequest("POST", paths.videoDetail, null, detailPayload(seriesID), { player: true });
   const entry = parseAppDetail(result, seriesID, now);
   if (detailCache.size >= 128) {
     detailCache.clear();
@@ -2796,11 +3267,6 @@ function variantHeight(meta) {
   return Number.isNaN(height) ? 0 : height;
 }
 
-function isHevc(codec) {
-  const text = String(codec || "").toLowerCase().trim();
-  return ["h265", "hevc", "h266", "vvc"].some((name) => text.includes(name));
-}
-
 function decodeVideoModel(raw) {
   if (isRecord(raw)) {
     return raw;
@@ -2966,13 +3432,13 @@ function playbackPayload(videoID) {
   });
 }
 
-function playbackQuery(deviceID, installID) {
+function playbackQuery(device) {
   return [
     { key: "device_platform", value: "android" },
     { key: "os", value: "android" },
     { key: "ssmix", value: "a" },
     { key: "_rticket", value: "0" },
-    { key: "cdid", value: deviceID },
+    { key: "cdid", value: device.cdid || device.deviceId },
     { key: "channel", value: "vivo_8662_64" },
     { key: "aid", value: "8662" },
     { key: "app_name", value: "novelread" },
@@ -2996,23 +3462,28 @@ function playbackQuery(deviceID, installID) {
     { key: "player_so_load", value: "1" },
     { key: "is_android_pad_screen", value: "0" },
     { key: "rom_version", value: "V417IR+release-keys" },
-    { key: "iid", value: installID },
-    { key: "device_id", value: deviceID },
+    { key: "iid", value: device.installId },
+    { key: "device_id", value: device.deviceId },
   ];
 }
 
 function playbackRequest(videoID, nowMs) {
-  const registerError = ensureDevice(false, "");
+  const registerError = ensurePlayDevice("");
   if (registerError !== null) {
     throw registerError;
   }
   const state = loadState();
-  if (state.deviceId === "" || state.installId === "") {
-    throw new Error("红果设备标识缺失");
+  if (state.playDeviceId === "" || state.playInstallId === "") {
+    throw new Error("红果播放设备标识缺失");
   }
   const payload = playbackPayload(videoID);
   const body = new Uint8Array(host.gzip(utf8Bytes(payload)));
-  const signed = v5SignPlayback(playBaseUrl + paths.playModel, playbackQuery(state.deviceId, state.installId), body, nowMs);
+  const device = {
+    deviceId: state.playDeviceId,
+    installId: state.playInstallId,
+    cdid: state.playCdid,
+  };
+  const signed = v5SignPlayback(playBaseUrl + paths.playModel, playbackQuery(device), body, nowMs);
 
   const response = host.fetch({
     method: "POST",
@@ -3090,7 +3561,7 @@ function resolveAppMedia(videoID, now) {
   let lastError = null;
   for (const request of playbackFallbacks(videoID)) {
     try {
-      const result = appRequest("POST", request.path, null, request.payload);
+      const result = appRequest("POST", request.path, null, request.payload, { player: true });
       const model = videoModelOf(result, videoID);
       return selectAppMedia(model);
     } catch (error) {
@@ -3244,8 +3715,22 @@ function searchNames(keyword) {
 }
 
 function searchPage(keyword, pageNumber) {
-  const offset = String((pageNumber - 1) * 10);
-  const extra = { query: keyword, offset, count: "10", tab_type: "29" };
+  const offset = String((pageNumber - 1) * 15);
+  const extra = {
+    version_code: "73532",
+    version_name: "7.3.5.32",
+    manifest_version_code: "73532",
+    update_version_code: "73532",
+    pv_player: "73532",
+    query: keyword,
+    count: "0",
+    tab_type: "11",
+    offset,
+    bookshelf_search_plan: "4",
+    search_source: "0",
+    use_correct: "true",
+    user_is_login: "0",
+  };
   if (pageNumber > 1) {
     extra.passback = offset;
     const stored = searchIds[keyword];
@@ -3256,7 +3741,7 @@ function searchPage(keyword, pageNumber) {
   const result = appRequest("GET", paths.searchTab, extra, null);
   let tab = null;
   for (const item of anyList(result.search_tabs)) {
-    if (isRecord(item) && mapString(item, "tab_type") === "29") {
+    if (isRecord(item) && mapString(item, "tab_type") === "11") {
       tab = item;
     }
   }
@@ -3383,390 +3868,6 @@ function searchScore(dramaId, title) {
   }
   return "";
 }
-
-function suggestions(query) {
-  const keyword = normalizeSearchKeyword(query);
-  const cached = suggestionCache.get(keyword);
-  if (cached && Date.now() < cached.expiresAt) {
-    return cached.items;
-  }
-  const items = [];
-  const seen = new Set();
-  for (const record of suggestionRecords(keyword, 10)) {
-    let name;
-    try {
-      name = normalizeSearchKeyword(record.name);
-    } catch (error) {
-      continue;
-    }
-    const key = name.toLowerCase();
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    const allowed = ["short_play_name", "short_play_category", "common_query", "actor_name", "short_play_actor"];
-    const kind = allowed.indexOf(record.wordType) >= 0 ? record.wordType : "";
-    items.push({ name, type: kind });
-    if (items.length === 10) {
-      break;
-    }
-  }
-  if (suggestionCache.size >= 128) {
-    suggestionCache.clear();
-  }
-  suggestionCache.set(keyword, { items, expiresAt: Date.now() + suggestionTtlMs });
-  /* 宿主契约：suggestions 返回纯名称数组 */
-  return items.map((item) => item.name);
-}
-
-/* ------------------------------------------------------------------ 题材分类 */
-
-function tagQuery(offset, session) {
-  const query = {
-    genre_type: "130",
-    query_gender: "1",
-    category_type: "5",
-    page_version: "2",
-    source: "detail",
-    limit: "12",
-    offset: String(offset),
-    client_req_type: offset > 0 ? "2" : "3",
-  };
-  if (session !== "") {
-    query.session_id = session;
-  }
-  return query;
-}
-
-function fetchTagCategories() {
-  const query = tagQuery(0, "");
-  query.category_id = "5000";
-  query.selected_item_from_front_page = "5000";
-  query.is_merged_landing_page = "true";
-  query.category_new_page_715 = "1";
-  const result = appRequest("GET", paths.tagLanding, query, null);
-  const categories = [];
-  const seen = new Set();
-  const selector = nestedMap(result, "data", "selector");
-  for (const value of anyList(selector === null ? null : selector.rows)) {
-    if (!isRecord(value) || mapString(value, "type") !== "dialog_bottom") {
-      continue;
-    }
-    for (const entry of anyList(value.items)) {
-      const item = isRecord(entry) ? entry : null;
-      const id = tagPrefix + mapString(item, "selector_item_id");
-      const name = mapString(item, "show_name");
-      if (item === null || name === "" || seen.has(id) || !tagPattern.test(id)) {
-        continue;
-      }
-      seen.add(id);
-      categories.push({ id, name });
-    }
-  }
-  if (categories.length === 0) {
-    throw new Error("红果题材列表为空");
-  }
-  return categories;
-}
-
-function fetchTagPage(category, page) {
-  let cursor = tagCursors[category];
-  if (!cursor || cursor.page !== page - 1) {
-    cursor = { page: page - 1, offset: (page - 1) * 12, session: "" };
-  }
-  const query = tagQuery(cursor.offset, cursor.session);
-  query.category_id = "0";
-  query.selected_items = category.replace(tagPrefix, "");
-  query.selected_order = "new_sort_hot";
-  const result = appRequest("GET", paths.tagLanding, query, null);
-  const data = nestedMap(result, "data");
-  const rows = anyList(data === null ? null : data.video_info);
-  const dramas = [];
-  for (const row of rows) {
-    const drama = dramaFromAny(row, "真人剧", Date.now());
-    if (drama !== null) {
-      dramas.push(drama);
-    }
-  }
-  if (rows.length > 0 && dramas.length === 0) {
-    throw new Error("红果题材未返回可识别的剧集");
-  }
-  let more = data !== null && data.has_more === true;
-  let next = parseInteger(mapString(data, "offset"));
-  if (Number.isNaN(next) || next <= cursor.offset) {
-    next = cursor.offset + rows.length;
-    more = more && rows.length > 0;
-  }
-  tagCursors[category] = { page, offset: next, session: mapString(data, "session_id") };
-  return { items: dramas, hasMore: more };
-}
-
-/* ------------------------------------------------------------------ 推荐 */
-
-const recommendationFeeds = [
-  { key: "home_feed", tabType: "16", bottomTab: "7" },
-  { key: "find_drama", tabType: "8", bottomTab: "" },
-];
-
-function recommendationQuery(genre, cursor, seen) {
-  const query = { genre, offset: 0, sessionId: "", cellId: "", showType: "", seen: [] };
-  if (typeof cursor === "string" && cursor.trim() !== "") {
-    let parsed;
-    try {
-      parsed = parseJson(cursor);
-    } catch (error) {
-      throw new Error("推荐位置已失效，请刷新推荐");
-    }
-    if (isRecord(parsed)) {
-      query.offset = parseInteger(parsed.offset) || 0;
-      query.sessionId = String(parsed.sessionId === undefined ? "" : parsed.sessionId);
-      query.cellId = String(parsed.cellId === undefined ? "" : parsed.cellId);
-      query.showType = String(parsed.showType === undefined ? "" : parsed.showType);
-    }
-  }
-  query.genre = genre;
-  query.seen = Array.isArray(seen) ? seen.map((item) => String(item)) : [];
-  return query;
-}
-
-function validateRecommendation(query) {
-  const known =
-    genres.some((genre) => genre.key === query.genre) ||
-    recommendationFeeds.some((feed) => feed.key === query.genre);
-  if (
-    !known ||
-    query.offset < 0 ||
-    query.offset > 1000000 ||
-    query.sessionId.length > 4096 ||
-    /[\r\n\u0000]/.test(query.sessionId) ||
-    query.seen.length > 540 ||
-    (query.cellId !== "" && !numericPattern.test(query.cellId)) ||
-    (query.showType !== "" && !numericPattern.test(query.showType))
-  ) {
-    throw new Error("推荐分类或分页参数无效，请重新获取");
-  }
-  for (const id of query.seen) {
-    if (!numericPattern.test(id.replace(/^hongguo:/, ""))) {
-      throw new Error("推荐分页含无效剧集 ID");
-    }
-  }
-  return query;
-}
-
-function cellPage(page, tabType, offset) {
-  const extra = {
-    cell_id: page.cellId,
-    change_type: "0",
-    offset: String(offset),
-    limit: "10",
-    session_id: page.sessionId,
-    tab_type: tabType,
-    client_req_type: "2",
-    show_type: page.showType,
-  };
-  const result = appRequest("GET", paths.cellChange, extra, null);
-  const data = nestedMap(result, "data");
-  const hasMore = data !== null && data.has_more === true;
-  const next = parseInteger(mapString(data, "next_offset"));
-  if (data === null || typeof data.has_more !== "boolean" || (hasMore && (Number.isNaN(next) || next <= offset))) {
-    throw new Error("红果推荐数据格式异常，已保留上次位置");
-  }
-  const view = nestedMap(data, "cell_view");
-  return {
-    cards: anyList(view === null ? null : view.cell_data),
-    next: Number.isNaN(next) ? offset : next,
-    hasMore,
-    session: mapString(data, "session_id"),
-  };
-}
-
-function feedRecommendations(query, tabType, bottomTab) {
-  const seen = new Set(query.seen.map((id) => id.replace(/^hongguo:/, "")));
-  const page = {
-    items: [],
-    nextOffset: query.offset,
-    sessionId: query.sessionId,
-    cellId: query.cellId,
-    showType: query.showType,
-    hasMore: true,
-  };
-  let validRows = 0;
-  for (let attempt = 0; attempt < 3 && page.items.length === 0 && page.hasMore; attempt++) {
-    let cards = [];
-    if (page.cellId !== "") {
-      const helperOffset = page.nextOffset + 6;
-      const primary = cellPage(page, tabType, page.nextOffset);
-      let helper = null;
-      try {
-        helper = cellPage(Object.assign({}, page, { sessionId: page.sessionId }), tabType, helperOffset);
-      } catch (error) {
-        helper = null;
-      }
-      cards = primary.cards;
-      page.hasMore = primary.hasMore;
-      page.sessionId = firstNonEmpty(primary.session, page.sessionId);
-      if (primary.hasMore) {
-        page.nextOffset = primary.next;
-      }
-      if (helper !== null && primary.hasMore && primary.next === helperOffset) {
-        cards = cards.concat(helper.cards);
-        page.hasMore = helper.hasMore;
-        if (helper.hasMore) {
-          page.nextOffset = helper.next;
-        }
-      }
-    } else {
-      const extra = { tab_type: tabType, offset: String(page.nextOffset), client_req_type: "1" };
-      if (bottomTab !== "") {
-        extra.bottom_tab_type = bottomTab;
-        extra.landing_bottom_tab_type = bottomTab;
-      }
-      if (page.sessionId !== "") {
-        extra.session_id = page.sessionId;
-        extra.client_req_type = "2";
-      }
-      const result = appRequest("GET", paths.bookmallTab, extra, null);
-      let tab = null;
-      const data = nestedMap(result, "data");
-      for (const item of anyList(data === null ? null : data.tab_item)) {
-        if (isRecord(item) && mapString(item, "tab_type") === tabType) {
-          tab = item;
-        }
-      }
-      if (tab === null) {
-        throw new Error("红果推荐数据格式异常，已保留上次位置");
-      }
-      if (page.sessionId === "") {
-        page.sessionId = mapString(tab, "session_id");
-      }
-      page.nextOffset++;
-      for (const cell of anyList(tab.cell_data)) {
-        const cellMap = isRecord(cell) ? cell : null;
-        if (cellMap === null) {
-          continue;
-        }
-        cards = cards.concat(anyList(cellMap.cell_data));
-        const id = mapString(cellMap, "cell_id");
-        const next = parseInteger(mapString(cellMap, "next_offset"));
-        if (!Number.isNaN(next) && next > 0 && mapString(cellMap, "show_type") === "506" && numericPattern.test(id)) {
-          page.cellId = id;
-          page.showType = "506";
-          page.nextOffset = next;
-        }
-      }
-    }
-    for (const card of cards) {
-      const cardMap = isRecord(card) ? card : null;
-      if (cardMap === null) {
-        continue;
-      }
-      for (const video of anyList(cardMap.video_data)) {
-        let row = isRecord(video) ? video : null;
-        if (row === null) {
-          continue;
-        }
-        if (isRecord(row.video_detail) && Object.keys(row.video_detail).length > 0) {
-          row = row.video_detail;
-        }
-        const drama = dramaFromAny(row, "", Date.now());
-        if (drama === null) {
-          continue;
-        }
-        validRows++;
-        const id = drama.id.replace(/^hongguo:/, "");
-        if (!seen.has(id)) {
-          seen.add(id);
-          page.items.push(drama);
-        }
-      }
-    }
-  }
-  if (page.sessionId.length > 4096 || /[\r\n\u0000]/.test(page.sessionId)) {
-    throw new Error("红果推荐分页标记无效");
-  }
-  if (!page.hasMore) {
-    return page;
-  }
-  if (validRows === 0) {
-    throw new Error("红果推荐未返回可识别的剧集");
-  }
-  if (page.items.length === 0 || page.nextOffset > 1000000) {
-    throw new Error("红果推荐分页未前进，可重试或重新获取");
-  }
-  return page;
-}
-
-function categoryRecommendations(query) {
-  const genre = genres.find((item) => item.key === query.genre);
-  const scene = genre ? genre.scene : "";
-  const category = genre ? genre.name : "";
-  const seen = new Set();
-  const filterIds = [];
-  for (const id of query.seen) {
-    const value = id.replace(/^hongguo:/, "");
-    if (!seen.has(value)) {
-      seen.add(value);
-      filterIds.push(value);
-    }
-  }
-  const payload = {
-    req_scene: scene,
-    offset: query.offset,
-    limit: 54,
-    req_type: "only_content",
-    need_selector_panel: false,
-    client_req_type: query.offset > 0 ? 2 : 3,
-    session_id: query.sessionId,
-    filter_ids: filterIds.join(","),
-    select_items: {
-      genre: [query.genre],
-      sort: [],
-      gender: [],
-      category_dim_theme: [],
-      category_dim_role: [],
-      category_dim_epoch: [],
-      online_time: [],
-      creation_status: [],
-    },
-  };
-  const result = appRequest("POST", paths.landpage, null, payload);
-  const data = nestedMap(result, "data");
-  const rows = data === null ? null : data.video_data;
-  const hasMore = data !== null && data.has_more === true;
-  const next = parseInteger(mapString(data, "next_offset"));
-  if (!Array.isArray(rows) || data === null || typeof data.has_more !== "boolean" || (hasMore && Number.isNaN(next))) {
-    throw new Error("红果推荐数据格式异常，已保留上次位置");
-  }
-  const page = { items: [], nextOffset: Number.isNaN(next) ? query.offset : next, sessionId: mapString(data, "session_id"), hasMore };
-  let validRows = 0;
-  for (const row of rows) {
-    const drama = dramaFromAny(row, category, Date.now());
-    if (drama !== null) {
-      validRows++;
-    }
-    const id = drama === null ? "" : drama.id.replace(/^hongguo:/, "");
-    if (drama === null || seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    page.items.push(drama);
-  }
-  if (rows.length > 0 && validRows === 0) {
-    throw new Error("红果推荐未返回可识别的剧集");
-  }
-  if (hasMore && (page.nextOffset <= query.offset || page.nextOffset > 1000000 || page.items.length === 0)) {
-    throw new Error("红果推荐分页未前进，可重试或重新获取");
-  }
-  if (!hasMore && (page.nextOffset < query.offset || page.nextOffset > 1000000)) {
-    page.nextOffset = query.offset;
-  }
-  if (page.sessionId.length > 4096 || /[\r\n\u0000]/.test(page.sessionId)) {
-    throw new Error("红果推荐分页标记无效");
-  }
-  return page;
-}
-
-/* ------------------------------------------------------------------ 榜单 */
 
 function htmlNodes(root, predicate, out) {
   const found = out || [];
@@ -4086,11 +4187,6 @@ function playbackIds(task) {
   return { series: seriesID, video: videoID };
 }
 
-function startOfEpisode(chapter) {
-  const number = chapterIndexOf(chapter, 1);
-  return number > 0 ? number : 1;
-}
-
 function parseDanmaku(result, videoID, start, duration) {
   const data = nestedMap(result, "data");
   const rows = data === null ? null : data.data_list;
@@ -4175,7 +4271,7 @@ function danmaku(series, video, start, duration) {
         need_danmaku_guide_type: [1, 3, 4, 2],
       },
     };
-    const result = appRequest("POST", paths.commentList + video + "/v1/", null, payload, { comment: true, background: true });
+    const result = appRequest("POST", paths.commentList + video + "/v1/", null, payload, { player: true, background: true });
     page = parseDanmaku(result, video, start, duration);
   } catch (caught) {
     error = caught;
@@ -4249,72 +4345,8 @@ function extraMetadata(drama, sourceID) {
 
 function validCategory(category) {
   const text = String(category === null || category === undefined ? "" : category).trim();
-  return (
-    genres.some((genre) => genre.key === text) ||
-    audioCategories.some((item) => item.key === text) ||
-    tagPattern.test(text)
-  );
+  return text === "" || genres.some((genre) => genre.key === text);
 }
-
-function categories(force) {
-  const out = genres
-    .map((genre) => ({ id: genre.key, name: genre.name }))
-    .concat(audioCategories.map((item) => ({ id: item.key, name: item.name })));
-  try {
-    const tags = fetchTagCategories();
-    return out.concat(tags);
-  } catch (error) {
-    if (out.length > 0) {
-      return { items: out, incomplete: true };
-    }
-    throw error;
-  }
-}
-
-function catalogPage(page, category) {
-  const text = String(category === null || category === undefined ? "" : category).trim();
-  if (audioCategories.some((item) => item.key === text)) {
-    return audioCatalogPage(page, text);
-  }
-  const now = Date.now();
-  if (text.startsWith(tagPrefix)) {
-    const result = fetchTagPage(text, Math.max(1, page));
-    return { items: result.items, hasMore: result.hasMore, warning: "" };
-  }
-  let items = [];
-  let catalogError = null;
-  try {
-    const fetched = fetchAppCatalogCategory(text, now);
-    items = fetched.items;
-    if (fetched.errors.length > 0) {
-      catalogError = new Error(fetched.errors.join("；"));
-    }
-  } catch (error) {
-    catalogError = error;
-  }
-  let hasMore = catalogHasMore(loadState());
-  if (text !== "") {
-    const cursor = loadState().feeds["category:" + text];
-    hasMore = !(cursor && cursor.exhausted);
-  }
-  if (items.length === 0 && catalogError !== null && (text === "" || text === "short_play")) {
-    try {
-      const web = fetchWebCategoryPage("real-drama?page=" + Math.max(1, page), "真人剧", now);
-      items = web.items;
-      hasMore = Math.max(1, page) < web.totalPages;
-      catalogError = null;
-    } catch (error) {
-      /* 保留 App 侧错误 */
-    }
-  }
-  return {
-    items,
-    hasMore,
-    warning: catalogError === null ? "" : message(catalogError),
-  };
-}
-
-/* ------------------------------------------------------------------ 听书 / 小说 */
 
 function bookCacheKey(bookID) {
   return "hongguo:book:" + bookID;
@@ -4342,37 +4374,6 @@ function bookCacheWrite(bookID, entry) {
 }
 
 /* book_data 可能藏在任意一层 cell 里，深度遍历收集 */
-function audioBooks(value) {
-  const books = [];
-  const walk = (node, depth) => {
-    if (depth > 8) {
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        walk(item, depth + 1);
-      }
-      return;
-    }
-    if (!isRecord(node)) {
-      return;
-    }
-    if (Array.isArray(node.book_data)) {
-      for (const item of node.book_data) {
-        if (isRecord(item)) {
-          books.push(item);
-        }
-      }
-    }
-    for (const key of Object.keys(node)) {
-      if (key !== "book_data" && (Array.isArray(node[key]) || isRecord(node[key]))) {
-        walk(node[key], depth + 1);
-      }
-    }
-  };
-  walk(value, 0);
-  return books;
-}
 
 function audioDrama(book, category) {
   const bookID = mapString(book, "book_id", "bookId");
@@ -4416,88 +4417,6 @@ function audioDrama(book, category) {
     episodeCount: count,
     tags,
   };
-}
-
-function audioTab(category) {
-  const found = audioCategories.find((item) => item.key === category);
-  return found ? found.tab : audioCategories[0].tab;
-}
-
-function audioFeed(tab, first) {
-  const extra = { tab_type: tab, offset: "0", client_req_type: first ? "1" : "2" };
-  const result = appRequest("GET", paths.bookmallTab, extra, null);
-  for (const item of anyList(nestedMap(result, "data") === null ? null : nestedMap(result, "data").tab_item)) {
-    if (isRecord(item) && mapString(item, "tab_type") === tab) {
-      return audioBooks(item);
-    }
-  }
-  throw new Error("红果听书频道数据格式异常");
-}
-
-function audioCatalogPage(page, category) {
-  const pageNumber = Math.max(1, page);
-  /* 书城 tab 不认页码，翻页时多试几次直到拿到未入库的新书 */
-  const attempts = pageNumber > 1 ? 3 : 1;
-  const items = [];
-  const seen = new Set();
-  for (let attempt = 0; attempt < attempts && items.length === 0; attempt++) {
-    for (const book of audioFeed(audioTab(category), pageNumber === 1)) {
-      const drama = audioDrama(book, category === "listen" ? "听书" : "小说");
-      if (drama === null || seen.has(drama.id) || (pageNumber > 1 && host.isKnown(drama.id))) {
-        continue;
-      }
-      seen.add(drama.id);
-      items.push(drama);
-    }
-  }
-  return { items, hasMore: items.length > 0 && pageNumber < 200, warning: "" };
-}
-
-function searchAudio(page, query) {
-  const pageNumber = Math.max(1, page);
-  const offset = String((pageNumber - 1) * audioSearchSize);
-  const extra = { query, offset, count: String(audioSearchSize), tab_type: audioSearchTab };
-  if (pageNumber > 1) {
-    extra.passback = offset;
-    try {
-      const stored = host.cacheGet("hongguo:audioSearch:" + query);
-      if (typeof stored === "string" && stored !== "") {
-        extra.search_id = stored;
-      }
-    } catch (error) {
-      /* 没有 search_id 也能翻页 */
-    }
-  }
-  const result = appRequest("GET", paths.audioSearch, extra, null);
-  let tab = null;
-  for (const item of anyList(result.search_tabs)) {
-    if (isRecord(item) && mapString(item, "tab_type") === audioSearchTab) {
-      tab = item;
-    }
-  }
-  if (tab === null) {
-    throw new Error("红果听书搜索未返回有效结果");
-  }
-  const searchID = mapString(tab, "search_id");
-  if (pageNumber === 1 && searchID !== "") {
-    try {
-      host.cacheSet("hongguo:audioSearch:" + query, searchID, 30 * 60 * 1000);
-    } catch (error) {
-      /* 忽略缓存失败 */
-    }
-  }
-  const items = [];
-  const seen = new Set();
-  for (const cell of anyList(tab.data)) {
-    for (const book of anyList(isRecord(cell) ? cell.book_data : null)) {
-      const drama = audioDrama(book, "听书");
-      if (drama !== null && !seen.has(drama.sourceId)) {
-        seen.add(drama.sourceId);
-        items.push(drama);
-      }
-    }
-  }
-  return { items, hasMore: tab.has_more === true };
 }
 
 function audioTone(bookID) {
@@ -4718,74 +4637,6 @@ function resolveMedia(task) {
   }
 }
 
-function search(page, query) {
-  const keyword = normalizeSearchKeyword(query);
-  const pageNumber = Math.max(1, page);
-  /* 听书与短剧并行搜：一侧失败只降级成提示，不影响另一侧结果 */
-  let audio = null;
-  let audioError = null;
-  try {
-    audio = searchAudio(pageNumber, keyword);
-  } catch (error) {
-    audioError = error;
-  }
-  const audioItems = audio === null ? [] : audio.items;
-  let video = null;
-  let videoError = null;
-  try {
-    video = pageNumber <= 1 ? searchDramas(keyword) : searchPageCached(keyword, pageNumber);
-  } catch (error) {
-    videoError = error;
-  }
-  if (video === null && audioItems.length === 0) {
-    throw videoError;
-  }
-  const warnings = [];
-  if (video !== null && typeof video.warning === "string" && video.warning !== "") {
-    warnings.push(video.warning);
-  }
-  if (videoError !== null) {
-    warnings.push("红果短剧搜索暂不可用：" + message(videoError));
-  }
-  if (audioError !== null) {
-    warnings.push("红果听书搜索暂不可用：" + message(audioError));
-  }
-  return {
-    items: (video === null ? [] : video.items).concat(audioItems),
-    hasMore: (video !== null && video.hasMore) || (audio !== null && audio.hasMore),
-    warning: warnings.join("；"),
-  };
-}
-
-function recommendations(genre, cursor, seen) {
-  const query = validateRecommendation(recommendationQuery(String(genre || ""), cursor, seen));
-  let page = null;
-  const feed = recommendationFeeds.find((item) => item.key === query.genre);
-  if (feed) {
-    page = feedRecommendations(query, feed.tabType, feed.bottomTab);
-  } else {
-    page = categoryRecommendations(query);
-  }
-  const next = JSON.stringify({
-    genre: query.genre,
-    offset: page.nextOffset,
-    sessionId: page.sessionId,
-    cellId: page.cellId || "",
-    showType: page.showType || "",
-    seen: query.seen,
-  });
-  return { items: page.items, cursor: next, hasMore: page.hasMore };
-}
-
-function validRecommendation(genre, cursor) {
-  try {
-    validateRecommendation(recommendationQuery(String(genre || ""), cursor, []));
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
 function danmakuIds(task) {
   return playbackIds(task);
 }
@@ -4818,7 +4669,7 @@ function restoreCatalogState(raw) {
       return;
     }
   }
-  if (!isRecord(state) || state.version !== 1) {
+  if (!isRecord(state) || (state.version !== 1 && state.version !== 2)) {
     return;
   }
   if (!numericPattern.test(String(state.deviceId || "")) || !numericPattern.test(String(state.installId || ""))) {
@@ -4833,7 +4684,8 @@ function restoreCatalogState(raw) {
   const feeds = {};
   for (const name of Object.keys(restored.feeds || {})) {
     const cursor = restored.feeds[name];
-    const known = genres.some((genre) => name === genre.key || name === "category:" + genre.key);
+    const key = name.startsWith("catalog:") ? name.slice(8) : name.startsWith("category:") ? name.slice(9) : name;
+    const known = key === "" || genres.some((genre) => genre.key === key);
     if (
       !isRecord(cursor) ||
       !known ||
@@ -4886,7 +4738,7 @@ function coverAddressOf(drama, sourceID) {
   if (!numericPattern.test(text)) {
     throw new Error("无效的红果剧集 ID");
   }
-  const result = appRequest("POST", paths.videoDetail, null, { series_id: String(sourceID) });
+  const result = appRequest("POST", paths.videoDetail, null, detailPayload(sourceID), { player: true });
   const row = nestedMap(result, "data", "video_data");
   if (mapString(row, "series_id_str", "series_id") !== String(sourceID)) {
     throw new Error("红果详情与请求剧集不符");
@@ -4896,6 +4748,303 @@ function coverAddressOf(drama, sourceID) {
 
 function seasons() {
   return [];
+}
+
+/* ------------------------------------------------------------------ 目录/推荐（lvguo 接口） */
+
+function feedChannelOf(category) {
+  if (category === "comic_series") {
+    return "36";
+  }
+  if (category === "short_play" || category === "ai_series") {
+    return "39";
+  }
+  return "16";
+}
+
+function collectFeedDramas(value, out, seen, category, now, depth) {
+  if (depth > 6 || out.length >= 120) {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectFeedDramas(item, out, seen, category, now, depth + 1);
+    }
+    return;
+  }
+  if (!isRecord(value)) {
+    return;
+  }
+  const drama = dramaFromAny(value, category, now);
+  if (drama !== null && !seen.has(drama.id)) {
+    seen.add(drama.id);
+    out.push(drama);
+  }
+  for (const key of Object.keys(value)) {
+    const child = value[key];
+    if (Array.isArray(child) || isRecord(child)) {
+      collectFeedDramas(child, out, seen, category, now, depth + 1);
+    }
+  }
+}
+
+function feedCellOf(tab) {
+  for (const cell of anyList(tab.cell_data)) {
+    if (!isRecord(cell)) {
+      continue;
+    }
+    const id = firstNonEmpty(mapString(cell, "cell_id_str"), mapString(cell, "cell_id"));
+    if (numericPattern.test(id) && id !== "0") {
+      return id;
+    }
+  }
+  return "";
+}
+
+function feedInitial(channel, category, now) {
+  const result = appRequest("GET", paths.bookmallTab, {
+    bottom_tab_type: "7",
+    landing_bottom_tab_type: "7",
+    need_personal_recommend: "1",
+    device_level: "3",
+    screen_width_px: "1078",
+    is_horizontal_screen: "false",
+    disable_digg_stat: "false",
+    auth_aweme: "true",
+    auth_backward: "true",
+    has_video_cache: "false",
+    last_tab_type: "0",
+    last_tab_index: "0",
+    tab_index: "0",
+    req_rank_category_id: "0",
+    video_type_preferences_str: "[]",
+    tab_type: channel,
+    offset: "0",
+    session_id: "",
+    client_req_type: "1",
+  }, null);
+  let tab = null;
+  for (const item of anyList(nested(result, "data", "tab_item"))) {
+    if (isRecord(item) && mapString(item, "tab_type") === channel) {
+      tab = item;
+    }
+  }
+  if (tab === null) {
+    throw new Error("红果推荐频道加载失败");
+  }
+  const items = [];
+  const seen = new Set();
+  collectFeedDramas(tab.cell_data, items, seen, category, now, 0);
+  const cellId = feedCellOf(tab);
+  return {
+    items,
+    cellId,
+    plan: mapString(tab, "bookstore_id"),
+    session: mapString(tab, "session_id"),
+    more: cellId !== "",
+  };
+}
+
+function feedMore(channel, cellId, plan, offset, session, category, now) {
+  const result = appRequest("GET", paths.cellChange, {
+    bottom_tab_type: "7",
+    client_req_type: "2",
+    client_template: "7",
+    change_type: "0",
+    category_id: "0",
+    cell_sub_id: "0",
+    limit: "0",
+    need_personal_recommend: "1",
+    video_type_preferences_str: "[]",
+    cell_id: cellId,
+    plan_id: plan,
+    tab_type: channel,
+    offset: String(offset),
+    session_id: session,
+    filter_ids: "",
+  }, null);
+  const cell = nestedMap(result, "data", "cell_view");
+  if (cell === null) {
+    throw new Error("红果推荐数据格式异常");
+  }
+  const items = [];
+  const seen = new Set();
+  collectFeedDramas(cell.cell_data, items, seen, category, now, 0);
+  const next = parseInteger(mapString(cell, "next_offset"));
+  const hasMore = cell.has_more === true && !Number.isNaN(next) && next > offset;
+  return {
+    items,
+    next: Number.isNaN(next) ? offset : next,
+    session: firstNonEmpty(mapString(cell, "session_id"), session),
+    more: hasMore,
+  };
+}
+
+function categories(force) {
+  return [
+    { id: "", name: "推荐" },
+    { id: "short_play", name: "真人剧" },
+    { id: "comic_series", name: "漫剧" },
+    { id: "ai_series", name: "AI剧" },
+  ];
+}
+
+function catalogPage(page, category) {
+  const text = String(category === null || category === undefined ? "" : category).trim();
+  const known = text === "" || genres.some((genre) => genre.key === text);
+  if (!known) {
+    throw new Error("红果分类无效");
+  }
+  const now = Date.now();
+  const key = "catalog:" + text;
+  const cursor = cursorOf(key);
+  const channel = feedChannelOf(text);
+
+  if (cursor.lastId === "") {
+    const first = feedInitial(channel, text, now);
+    const state = Object.assign(emptyCursor(), {
+      offset: 0,
+      lastId: first.cellId,
+      pageSignature: first.plan,
+      sessionId: first.session,
+      initialized: true,
+      exhausted: !first.more,
+      updatedAt: now,
+    });
+    saveCursor(key, state);
+    return { items: first.items, hasMore: first.more, warning: "" };
+  }
+
+  const more = feedMore(channel, cursor.lastId, cursor.pageSignature, cursor.offset, cursor.sessionId, text, now);
+  cursor.offset = more.next;
+  cursor.sessionId = more.session;
+  cursor.initialized = true;
+  cursor.exhausted = !more.more;
+  cursor.updatedAt = now;
+  saveCursor(key, cursor);
+  return { items: more.items, hasMore: more.more, warning: "" };
+}
+
+function recommendations(genre, cursor, seen) {
+  const key = String(genre || "");
+  if (key !== "" && !genres.some((item) => item.key === key)) {
+    throw new Error("推荐分类无效");
+  }
+  const seenIds = new Set((Array.isArray(seen) ? seen : []).map((id) => String(id).replace(/^hongguo:/, "")));
+  let state = { offset: 0, cellId: "", plan: "", session: "" };
+  if (typeof cursor === "string" && cursor.trim() !== "") {
+    let parsed;
+    try {
+      parsed = parseJson(cursor);
+    } catch (error) {
+      throw new Error("推荐位置已失效，请刷新推荐");
+    }
+    if (isRecord(parsed)) {
+      state = {
+        offset: parseInteger(parsed.offset) || 0,
+        cellId: String(parsed.cellId || ""),
+        plan: String(parsed.plan || ""),
+        session: String(parsed.session || ""),
+      };
+    }
+  }
+
+  const now = Date.now();
+  const channel = feedChannelOf(key);
+  let items = [];
+  let hasMore = false;
+  let nextState = state;
+  if (state.cellId === "") {
+    const first = feedInitial(channel, key, now);
+    items = first.items;
+    hasMore = first.more;
+    nextState = { offset: 0, cellId: first.cellId, plan: first.plan, session: first.session };
+  } else {
+    const more = feedMore(channel, state.cellId, state.plan, state.offset, state.session, key, now);
+    items = more.items;
+    hasMore = more.more;
+    nextState = { offset: more.next, cellId: state.cellId, plan: state.plan, session: more.session };
+  }
+
+  const filtered = items.filter((item) => !seenIds.has(String(item.sourceId)));
+  return {
+    items: filtered,
+    cursor: JSON.stringify(nextState),
+    hasMore,
+  };
+}
+
+function validRecommendation(genre, cursor) {
+  try {
+    const key = String(genre || "");
+    if (key !== "" && !genres.some((item) => item.key === key)) {
+      return false;
+    }
+    if (typeof cursor === "string" && cursor.trim() !== "") {
+      const parsed = parseJson(cursor);
+      if (!isRecord(parsed)) {
+        return false;
+      }
+      const offset = parseInteger(parsed.offset);
+      if (Number.isNaN(offset) || offset < 0 || offset > 1000000) {
+        return false;
+      }
+    }
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function search(page, query) {
+  const keyword = normalizeSearchKeyword(query);
+  const pageNumber = Math.max(1, page);
+  const result = pageNumber <= 1 ? searchDramas(keyword) : searchPageCached(keyword, pageNumber);
+  return { items: result.items, hasMore: result.hasMore, warning: "" };
+}
+
+function suggestions(query) {
+  const keyword = String(query === null || query === undefined ? "" : query).trim();
+  if (keyword === "") {
+    return [];
+  }
+  const cacheKey = "suggest:" + keyword;
+  const cached = suggestionCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.items;
+  }
+  const result = appRequest("GET", paths.searchSuggest, {
+    version_code: "72232",
+    version_name: "7.2.2.32",
+    manifest_version_code: "72232",
+    update_version_code: "72232",
+    pv_player: "72232",
+    q: keyword,
+    count: "0",
+    tab_type: "11",
+    bookshelf_search_plan: "4",
+    search_source: "0",
+    bookstore_tab: "0",
+    user_is_login: "0",
+  }, null);
+  const items = [];
+  const seen = new Set();
+  for (const row of anyList(nested(result, "data", "query_result_v2"))) {
+    if (!isRecord(row)) {
+      continue;
+    }
+    const name = firstNonEmpty(mapString(row, "name", "book_name", "title")).trim();
+    if (name === "" || seen.has(name) || items.length >= 10) {
+      continue;
+    }
+    seen.add(name);
+    items.push(name);
+  }
+  if (suggestionCache.size >= 128) {
+    suggestionCache.clear();
+  }
+  suggestionCache.set(cacheKey, { items, expiresAt: Date.now() + suggestionTtlMs });
+  return items;
 }
 
 module.exports = {
