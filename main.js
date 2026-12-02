@@ -26,8 +26,10 @@
  *   4. Go 的 goroutine/context 去重改为同进程缓存 + 顺序请求。
  *   5. 取流链路按 D:\My\code\lvguo-core-main\core\src\upstream\content.rs 重写：
  *      独立播放设备（log5-applog passport 加密注册 + klink_egdi）、
- *      single / dynamic / videotab / legacy 四路由回退、空包换身份重试、
- *      fallback_api 二级取源（key_seed + AES-128-CBC 地址解密）。
+ *      videotab / single / dynamic / legacy 四路由回退（dynamic 与 legacy 的
+ *      请求体按新版 MGetVideoModelV2 / GetVideoModel 区分）、空包换身份重试、
+ *      fallback_api 二级取源（key_seed + AES-128-CBC 地址解密），
+ *      X-Argus/X-Ladon 用真实 Simon/Speck 签名（旧实现填时间戳会被空包拒绝）。
  *      原 Go 版只打 multi_video_model/player，服务端改版后经常返回空包。
  */
 
@@ -2026,10 +2028,124 @@ function v5Gorgon(query, body, ts, rnd) {
   return "8404" + bytesToHex([rnd & 255, (rnd >>> 8) & 255, 0x40, 1]) + bytesToHex(mixed);
 }
 
+/* ------------------------------------------------------------------ 播放 Argus/Ladon */
+
+/*
+ * lvguo-core sign/argus.rs 的 playback_argus / playback_ladon：
+ * V5 取流接口会校验真实 Argus（protobuf + Simon-128/256 + 固定 AES 信封）
+ * 与 Ladon（Speck 变体），旧实现填 base64(时间戳) 会被服务端以 200 空包拒绝。
+ */
+const playbackArgusKeyHex = "fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304";
+const playbackArgusAesKey = hexToBytes("d31e3718288a1027baab59f146a09a9c");
+const playbackArgusAesIv = hexToBytes("ea180a0336ed352fcd24e4d50018ae54");
+let playbackArgusRounds = null;
+
+function playQueryValue(params, key) {
+  for (const param of params) {
+    if (param.key === key) {
+      return param.value;
+    }
+  }
+  return "";
+}
+
+function playbackSimonKeys() {
+  if (playbackArgusRounds !== null) {
+    return playbackArgusRounds;
+  }
+  const raw = hexToBytes(playbackArgusKeyHex);
+  const rounds = [];
+  for (let index = 0; index < 4; index++) {
+    rounds.push(readU64le(raw, index * 8));
+  }
+  const seq = 0x3dc94c3a046d678bn;
+  for (let index = 4; index < 72; index++) {
+    const mixed = (rotl64(rounds[index - 1], -3) ^ rounds[index - 3]) & mask64;
+    const bit = (seq >> BigInt((index - 4) % 62)) & 1n;
+    rounds.push(((~rounds[index - 4] & mask64) ^ mixed ^ rotl64(mixed, -1) ^ bit ^ 3n) & mask64);
+  }
+  playbackArgusRounds = rounds;
+  return rounds;
+}
+
+function playbackArgus(encoded, params, body, ts, nonce) {
+  const aid = firstNonEmpty(playQueryValue(params, "aid"), "1967");
+  const bodyMd5 = body !== null && body !== undefined && body.length > 0 ? md5Bytes(body) : new Uint8Array(16);
+  const bodyHash = sm3(bodyMd5);
+  const queryHash = encoded === "" ? sm3(new Uint8Array(16)) : sm3(utf8Bytes(encoded));
+
+  let counters = [];
+  counters = appendVarint(counters, 1, 1);
+  counters = appendVarint(counters, 2, 1);
+  counters = appendVarint(counters, 3, 1);
+  counters = appendVarint(counters, 7, 3348294860);
+
+  let device = [];
+  device = appendBytesField(device, 1, utf8Bytes("NX551J"));
+  device = appendVarint(device, 2, 8196);
+  device = appendVarint(device, 4, 2158626816);
+
+  let message = [];
+  message = appendVarint(message, 1, 1077940818);
+  message = appendVarint(message, 2, 2);
+  message = appendVarint(message, 3, nonce);
+  message = appendBytesField(message, 4, utf8Bytes(aid));
+  message = appendBytesField(message, 5, utf8Bytes(playQueryValue(params, "device_id")));
+  message = appendBytesField(message, 6, utf8Bytes("1611921764"));
+  message = appendBytesField(message, 7, utf8Bytes(playQueryValue(params, "version_name")));
+  message = appendBytesField(message, 8, utf8Bytes("v04.04.05-ov-android"));
+  message = appendVarint(message, 9, 134744640);
+  message = appendBytesField(message, 10, new Uint8Array(8));
+  message = appendVarint(message, 11, 0);
+  message = appendVarint(message, 12, (ts << 1) >>> 0);
+  message = appendBytesField(message, 13, bodyHash.subarray(0, 6));
+  message = appendBytesField(message, 14, queryHash.subarray(0, 6));
+  message = appendBytesField(message, 15, counters);
+  message = appendBytesField(message, 16, utf8Bytes(playQueryValue(params, "iid")));
+  message = appendBytesField(message, 20, utf8Bytes("none"));
+  message = appendVarint(message, 21, 738);
+  message = appendBytesField(message, 23, device);
+  message = appendVarint(message, 25, 2);
+
+  const plain = padPkcs7(new Uint8Array(message));
+  const rounds = playbackSimonKeys();
+  for (let offset = 0; offset < plain.length; offset += 16) {
+    let left = readU64le(plain, offset);
+    let right = readU64le(plain, offset + 8);
+    for (const round of rounds) {
+      const next = (left ^ (rotl64(right, 1) & rotl64(right, 8)) ^ rotl64(right, 2) ^ round) & mask64;
+      left = right;
+      right = next;
+    }
+    writeU64le(plain, offset, left);
+    writeU64le(plain, offset + 8, right);
+  }
+
+  const mask = [0xf2, 0xf7, 0xfc, 0xff, 0xf2, 0xf7, 0xfc, 0xff];
+  const tail = [0xea, 0xfb, 0x2c, 0xfe, 0x85, 0x68, 0x51, 0x91, 0x54];
+  const frame = concatBytes(mask, plain, tail);
+  for (let index = mask.length; index < frame.length; index++) {
+    frame[index] = (frame[index] ^ mask[index % mask.length]) & 255;
+  }
+  const reversed = copyBytes(frame);
+  reversed.reverse();
+  const container = padPkcs7(concatBytes(reversed, [0x61, 0x6f]));
+  const sealed = copyBytes(host.aesCbcEncrypt(playbackArgusAesKey, playbackArgusAesIv, container));
+  return base64Encode(concatBytes([0xf2, 0x81], sealed));
+}
+
+function playbackLadon(ts, params, nonce) {
+  const aid = firstNonEmpty(playQueryValue(params, "aid"), "1967");
+  return playerLadon(aid, ts, u32le(nonce));
+}
+
 function v5SignPlayback(base, params, body, nowMs) {
   const ts = Math.floor(nowMs / 1000) >>> 0;
   const hasBody = body !== null && body !== undefined;
   const bodyMd5 = hasBody ? md5Bytes(body) : new Uint8Array(16);
+  /* lvguo 每次请求都新建 PlaybackSigner：进程 nonce 与启动时间按单次请求生成 */
+  processNonce.value = base64UrlNoPad(randomBytes(18));
+  processNonce.started = nowMs;
 
   for (let offset = 0; offset < 1024; offset++) {
     const query = [];
@@ -2079,8 +2195,8 @@ function v5SignPlayback(base, params, body, nowMs) {
     const headers = {
       "X-Khronos": String(ts),
       "X-Gorgon": v5Gorgon(encoded, body, ts, (rnd[0] | (rnd[1] << 8)) & 0xffff),
-      "X-Argus": base64Encode(u32le(ts)),
-      "X-Ladon": base64Encode(u32be(ts)),
+      "X-Argus": playbackArgus(encoded, query, body, ts, readU32le(randomBytes(4), 0)),
+      "X-Ladon": playbackLadon(ts, query, readU32le(randomBytes(4), 0)),
       "X-Helios": v5Helios(ts),
       "X-Medusa": v5Medusa(queryHash, f13, ts, who, nowMs),
       "X-XS-From-Web": "0",
@@ -3199,31 +3315,34 @@ function playModelOf(envelope, videoID) {
   if (data === null) {
     throw new Error("红果播放接口未返回数据");
   }
-  let scope = data;
-  const typed = nestedMap(data, "1004");
-  if (typed !== null) {
-    scope = typed;
-  }
+  /* 与 lvguo 对齐：video_model_data[vid] → data["1"][vid] → data["1004"][vid] → data[vid] → data 本身 */
+  const candidates = [];
   const modelData = playJsonValue(data.video_model_data);
-  if (modelData !== null) {
-    scope = modelData;
+  if (modelData !== null && isRecord(modelData[videoID])) {
+    candidates.push(modelData[videoID]);
   }
-  const node = isRecord(scope[videoID]) ? scope[videoID] : null;
-  let model = node === null ? null : playJsonValue(node.video_model);
-  if (model === null && node !== null && node.video_list !== undefined && node.video_list !== null) {
-    model = node;
+  for (const key of ["1", "1004"]) {
+    const group = nestedMap(data, key);
+    if (group !== null && isRecord(group[videoID])) {
+      candidates.push(group[videoID]);
+    }
   }
-  if (model === null) {
-    model = playJsonValue(scope.video_model);
+  if (isRecord(data[videoID])) {
+    candidates.push(data[videoID]);
   }
-  if (model === null && scope.video_list !== undefined && scope.video_list !== null) {
-    model = scope;
+  candidates.push(data);
+  for (const node of candidates) {
+    let model = playJsonValue(node.video_model);
+    if (model === null && node.video_list !== undefined && node.video_list !== null) {
+      model = node;
+    }
+    if (model === null) {
+      continue;
+    }
+    const duration = parseFloatValue(mapString(model, "video_duration", "duration"));
+    return { model, durationMs: Number.isNaN(duration) ? 0 : Math.round(duration * 1000) };
   }
-  if (model === null) {
-    throw new Error("红果未返回该集的播放模型");
-  }
-  const duration = parseFloatValue(mapString(model, "video_duration", "duration"));
-  return { model, durationMs: Number.isNaN(duration) ? 0 : Math.round(duration * 1000) };
+  throw new Error("红果未返回该集的播放模型");
 }
 
 function extractFallbackApi(value) {
@@ -3413,7 +3532,28 @@ function playPayloadSingle(videoID) {
   });
 }
 
-function playPayloadMulti(videoID) {
+/* dynamic 走 MGetVideoModelV2Request：无 video_id/content_type，带 caller_scene */
+function playPayloadDynamic(videoID) {
+  return JSON.stringify({
+    biz_param: {
+      detail_page_version: 0,
+      device_level: 1,
+      disable_digg_stat: false,
+      disable_video_relate_book: false,
+      need_all_video_definition: true,
+      need_mp4_align: false,
+      use_os_player: false,
+      use_server_dns: false,
+      video_platform: 1024,
+      caller_scene: "player",
+    },
+    dr_scene: "player",
+    mixed_video_id_map: { 1: [videoID] },
+  });
+}
+
+/* legacy 走 GetVideoModelRequest：无 dr_scene，带 video_id/content_type */
+function playPayloadLegacy(videoID) {
   return JSON.stringify({
     biz_param: {
       detail_page_version: 0,
@@ -3426,8 +3566,7 @@ function playPayloadMulti(videoID) {
       use_server_dns: false,
       video_platform: 1024,
     },
-    dr_scene: "player",
-    mixed_video_id_map: { 1004: [videoID] },
+    mixed_video_id_map: { 1: [videoID] },
     video_id: videoID,
     content_type: 1,
   });
@@ -3481,11 +3620,18 @@ function playRouteEndpoint(route) {
   if (route === "legacy") {
     return playBaseUrl + "/novel/player/multi_video_model/v1/";
   }
-  return playBaseUrl + "/reading/bookapi/video_tab/multi_video_model/v1/";
+  /* video_tab 新端点：video_model/v1（旧 multi_video_model/v1 已失效） */
+  return playBaseUrl + "/reading/bookapi/video_tab/video_model/v1/";
 }
 
 function playRoutePayload(route, videoID) {
-  return route === "single" ? playPayloadSingle(videoID) : playPayloadMulti(videoID);
+  if (route === "single") {
+    return playPayloadSingle(videoID);
+  }
+  if (route === "legacy") {
+    return playPayloadLegacy(videoID);
+  }
+  return playPayloadDynamic(videoID);
 }
 
 /* ------------------------------------------------ 播放设备身份（独立于目录设备） */
@@ -3826,6 +3972,16 @@ function playbackIdentity(force) {
   throw new Error("红果播放设备不可用：" + message(playbackRegisterPauseError));
 }
 
+function playbackErrorCode(value) {
+  const text = String(value === null || value === undefined ? "" : value).trim();
+  return /^-?[0-9]{1,12}$/.test(text) ? text : "非数值";
+}
+
+function emptyPlaybackError(response, text) {
+  /* 带上响应体字节数，便于区分"签名被拒"与"接口真的没数据" */
+  return new Error(playEmptyMessage + " (HTTP " + response.status + ", " + text.length + " 字节)");
+}
+
 function playRequest(device, endpoint, payloadText) {
   const body = new Uint8Array(host.gzip(utf8Bytes(payloadText)));
   const signed = v5SignPlayback(endpoint, playQueryOf(device), body, Date.now());
@@ -3851,7 +4007,7 @@ function playRequest(device, endpoint, payloadText) {
   }
   const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
   if (text.replace(/\s+/g, "") === "") {
-    throw new Error(playEmptyMessage);
+    throw emptyPlaybackError(response, text);
   }
   let result;
   try {
@@ -3864,7 +4020,7 @@ function playRequest(device, endpoint, payloadText) {
   }
   const code = mapString(result, "code", "Code");
   if (code !== "" && code !== "0") {
-    throw new Error("红果播放接口错误码 " + truncate(code, 20));
+    throw new Error("红果播放接口错误码 " + playbackErrorCode(code));
   }
   return result;
 }
@@ -3874,9 +4030,9 @@ function playVideoTabRequest(device, videoID) {
     { key: "video_id", value: videoID },
     { key: "video_id_type", value: "0" },
     { key: "device_level", value: "1" },
-    { key: "need_all_video_definition", value: "1" },
-    { key: "need_mp4_align", value: "0" },
-    { key: "use_os_player", value: "0" },
+    { key: "need_all_video_definition", value: "true" },
+    { key: "need_mp4_align", value: "false" },
+    { key: "use_os_player", value: "false" },
     { key: "video_platform", value: "1024" },
     { key: "source", value: "0" },
     { key: "from_video_id", value: "" },
@@ -3904,7 +4060,7 @@ function playVideoTabRequest(device, videoID) {
   }
   const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
   if (text.replace(/\s+/g, "") === "") {
-    throw new Error(playEmptyMessage);
+    throw emptyPlaybackError(response, text);
   }
   let result;
   try {
@@ -3917,7 +4073,7 @@ function playVideoTabRequest(device, videoID) {
   }
   const code = mapString(result, "code", "Code");
   if (code !== "" && code !== "0") {
-    throw new Error("红果播放接口错误码 " + truncate(code, 20));
+    throw new Error("红果播放接口错误码 " + playbackErrorCode(code));
   }
   return result;
 }
@@ -3937,6 +4093,12 @@ function fetchPlayRoute(route, videoID) {
         if (data === null) {
           throw new Error("红果播放接口未返回数据");
         }
+        if (
+          (data.video_model === undefined || data.video_model === null) &&
+          (data.video_list === undefined || data.video_list === null)
+        ) {
+          throw new Error("红果播放接口未返回本集播放模型");
+        }
         const wrapped = { code: 0, data: {} };
         wrapped.data[videoID] = data;
         return wrapped;
@@ -3945,7 +4107,7 @@ function fetchPlayRoute(route, videoID) {
     } catch (error) {
       lastError = error;
       /* 服务端对刚注册的设备可能返回空包：强制换一个播放身份再试一次 */
-      if (attempt === 0 && message(error) === playEmptyMessage) {
+      if (attempt === 0 && message(error).indexOf(playEmptyMessage) === 0) {
         try {
           device = playbackIdentity(true);
           continue;
@@ -3959,7 +4121,7 @@ function fetchPlayRoute(route, videoID) {
   throw lastError === null ? new Error("红果播放接口暂不可用") : lastError;
 }
 
-const playRouteOrder = ["single", "dynamic", "videotab", "legacy"];
+const playRouteOrder = ["videotab", "single", "dynamic", "legacy"];
 const lastPlayRoute = { route: "", at: 0 };
 
 /* 记住最近一次成功的路由，10 分钟内优先复用（与 lvguo-core 一致） */
@@ -3995,7 +4157,12 @@ function resolveAppMedia(videoID, now) {
       failures.push(route + "：" + message(error));
     }
   }
-  throw new Error("红果播放接口不可用（" + truncate(failures.join("；"), 160) + "）");
+  const detail = truncate(failures.join("；"), 160);
+  if (playbackRegisterPauseError !== null) {
+    /* 播放设备注册失败时签名身份会退回目录设备，服务端通常只回空包 */
+    throw new Error("红果播放接口不可用（" + detail + "；播放设备注册失败：" + message(playbackRegisterPauseError) + "）");
+  }
+  throw new Error("红果播放接口不可用（" + detail + "）");
 }
 
 function resolveWebMedia(seriesID, videoID) {
