@@ -24,6 +24,11 @@
  *   3. 搜索未移植 provider_hongguo_search_seasons.go 的「季数补齐」：结果仍按
  *      标题相关度排序，只是同一部剧的多季可能分列。
  *   4. Go 的 goroutine/context 去重改为同进程缓存 + 顺序请求。
+ *   5. 取流链路按 D:\My\code\lvguo-core-main\core\src\upstream\content.rs 重写：
+ *      独立播放设备（log5-applog passport 加密注册 + klink_egdi）、
+ *      single / dynamic / videotab / legacy 四路由回退、空包换身份重试、
+ *      fallback_api 二级取源（key_seed + AES-128-CBC 地址解密）。
+ *      原 Go 版只打 multi_video_model/player，服务端改版后经常返回空包。
  */
 
 const siteBaseUrl = "https://hongguoduanju.com";
@@ -2748,31 +2753,159 @@ function contentKey(value) {
   return hexToBytes(hex);
 }
 
-function mediaAddresses(info) {
+/* 播放备用源（fallback_api）密钥盐，与设备注册 KDF 常量一致 */
+const playSeedSaltHex = "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58";
+const playRegisterUrl = "https://log5-applog-lq.fqnovel.com/service/2/device_register/";
+const playAlertUrl = "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/";
+const playRegisterUserAgent = "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+const videoTabUserAgent = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+const fallbackUserAgent = "com.phoenix.read/71932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3;tt-ok/3.12.13.20)";
+const playDeviceTtlMs = 2 * 60 * minuteMs;
+const playRegisterPauseMs = 10 * minuteMs;
+const playEmptyMessage = "红果播放接口未返回数据";
+
+function pkcs7Unpad(data) {
+  if (!data || data.length === 0) {
+    return data;
+  }
+  const padding = data[data.length - 1];
+  if (padding < 1 || padding > 16 || padding > data.length) {
+    return data;
+  }
+  for (let index = data.length - padding; index < data.length; index++) {
+    if (data[index] !== padding) {
+      return data;
+    }
+  }
+  return data.subarray(0, data.length - padding);
+}
+
+/* 兼容标准 / URL-safe base64，并在缺省填充时补齐 */
+function decodePlayBase64(value) {
+  const text = String(value === null || value === undefined ? "" : value).trim();
+  if (text === "" || text.length > 8 * 1024 * 1024) {
+    return null;
+  }
+  const candidates = [text];
+  if (/[-_]/.test(text)) {
+    candidates.push(text.replace(/-/g, "+").replace(/_/g, "/"));
+  }
+  for (const candidate of candidates) {
+    let padded = candidate;
+    const remainder = padded.length % 4;
+    if (remainder === 2) {
+      padded += "==";
+    } else if (remainder === 3) {
+      padded += "=";
+    } else if (remainder === 1) {
+      continue;
+    }
+    const decoded = base64Decode(padded);
+    if (decoded !== null && decoded.length > 0) {
+      return decoded;
+    }
+  }
+  return null;
+}
+
+/* fallback_api 下发的加密地址：sha512(seed + salt) 派生出 AES-128-CBC 密钥 */
+function decryptPlayAddress(decoded, seed) {
+  const cipherLength = Math.floor((decoded.length - 4) / 16) * 16;
+  if (cipherLength <= 0) {
+    return null;
+  }
+  let derived;
+  try {
+    derived = host.sha512(concatBytes(host.sha512(seed), hexToBytes(playSeedSaltHex)));
+  } catch (error) {
+    return null;
+  }
+  let plain;
+  try {
+    plain = copyBytes(
+      host.aesCbcDecrypt(
+        copyBytes(derived.subarray(0, 16)),
+        copyBytes(derived.subarray(16, 32)),
+        copyBytes(decoded.subarray(4, 4 + cipherLength)),
+      ),
+    );
+  } catch (error) {
+    return null;
+  }
+  const text = utf8Text(pkcs7Unpad(plain))
+    .replace(/\u0000/g, "")
+    .trim();
+  return isHttpAddress(text) ? text : null;
+}
+
+function playAddress(value, seed) {
+  let raw = "";
+  if (typeof value === "string") {
+    raw = value.trim();
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string" && item.trim() !== "") {
+        raw = item.trim();
+        break;
+      }
+    }
+  }
+  if (raw === "") {
+    return "";
+  }
+  if (isHttpAddress(raw)) {
+    return raw;
+  }
+  const decoded = decodePlayBase64(raw);
+  if (decoded === null) {
+    return "";
+  }
+  if (seed && seed.length > 0 && decoded.length >= 5 && decoded[0] === 0xa8 && decoded[2] === 1 && decoded[3] === 0) {
+    const plain = decryptPlayAddress(decoded, seed);
+    if (plain !== null) {
+      return plain;
+    }
+  }
+  const text = utf8Text(decoded)
+    .replace(/\u0000/g, "")
+    .trim();
+  return isHttpAddress(text) ? text : "";
+}
+
+function playAddresses(value, seed) {
   const out = [];
-  const seen = new Set();
-  const add = (value) => {
-    if (typeof value === "string") {
-      let address = value.trim();
-      if (address.length > 8192) {
-        return;
-      }
-      if (!isHttpAddress(address)) {
-        const decoded = decodeBase64Strict(address);
-        if (decoded === null) {
-          return;
-        }
-        address = utf8Text(decoded).trim();
-      }
-      if (isHttpAddress(address) && !seen.has(address)) {
-        seen.add(address);
+  const collect = (item) => {
+    if (typeof item === "string") {
+      const address = playAddress(item, seed);
+      if (address !== "" && out.indexOf(address) < 0) {
         out.push(address);
       }
       return;
     }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        add(item);
+    if (Array.isArray(item)) {
+      for (const child of item) {
+        collect(child);
+      }
+      return;
+    }
+    if (isRecord(item)) {
+      for (const key of Object.keys(item).sort()) {
+        collect(item[key]);
+      }
+    }
+  };
+  collect(value);
+  return out;
+}
+
+function mediaAddresses(info) {
+  const out = [];
+  const seen = new Set();
+  const add = (value) => {
+    for (const address of playAddresses(value, new Uint8Array(0))) {
+      if (!seen.has(address)) {
+        seen.add(address);
+        out.push(address);
       }
     }
   };
@@ -2782,105 +2915,262 @@ function mediaAddresses(info) {
   return out;
 }
 
-function variantHeight(meta) {
-  const height = parseInteger(mapString(meta, "vheight"));
-  const definitionText = mapString(meta, "definition");
-  const definition = parseInteger((definitionText.match(/[0-9]+/) || [""])[0]);
+/* 播放模型可能是对象、JSON 字符串或 base64 包裹的 JSON 字符串 */
+function playJsonValue(value) {
+  if (isRecord(value)) {
+    return value;
+  }
+  if (typeof value !== "string") {
+    return null;
+  }
+  const text = value.trim();
+  if (text === "" || text.length > 8 * 1024 * 1024) {
+    return null;
+  }
+  try {
+    const parsed = parseJson(text);
+    if (isRecord(parsed)) {
+      return parsed;
+    }
+  } catch (error) {
+    /* 继续尝试 base64 */
+  }
+  const decoded = decodePlayBase64(text);
+  if (decoded !== null && decoded.length > 0) {
+    try {
+      const parsed = parseJson(utf8Text(decoded));
+      if (isRecord(parsed)) {
+        return parsed;
+      }
+    } catch (error) {
+      return null;
+    }
+  }
+  return null;
+}
+
+/* video_list 可能是数组、以序号为键的对象，或 JSON 字符串 */
+function playRowsOf(value) {
+  if (Array.isArray(value)) {
+    return value.filter((row) => isRecord(row));
+  }
+  if (isRecord(value)) {
+    return Object.keys(value)
+      .sort()
+      .map((key) => value[key])
+      .filter((row) => isRecord(row));
+  }
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text === "") {
+      return [];
+    }
+    try {
+      return playRowsOf(parseJson(text));
+    } catch (error) {
+      return [];
+    }
+  }
+  return [];
+}
+
+function mapFlag(value) {
+  if (value === true) {
+    return true;
+  }
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    return text === "true" || text === "1";
+  }
+  if (typeof value === "number") {
+    return value !== 0;
+  }
+  return false;
+}
+
+function playGearRows(model, seed) {
+  const rows = playRowsOf(model.video_list);
+  const out = [];
+  for (const row of rows) {
+    const meta = playJsonValue(row.video_meta);
+    const metaRow = meta === null ? row : meta;
+    const encryption = playJsonValue(row.encrypt_info);
+    const enc = encryption === null ? {} : encryption;
+    const definition = firstNonEmpty(mapString(metaRow, "definition"), mapString(row, "quality_desc"));
+    const codec = firstNonEmpty(mapString(metaRow, "codec_type"), mapString(row, "codec_type"));
+    let width = parseInteger(mapString(metaRow, "vwidth"));
+    if (Number.isNaN(width) || width === 0) {
+      width = parseInteger(mapString(row, "width"));
+    }
+    if (Number.isNaN(width) || width === 0) {
+      width = parseInteger(mapString(row, "vwidth"));
+    }
+    if (Number.isNaN(width)) {
+      width = 0;
+    }
+    let height = parseInteger(mapString(metaRow, "vheight"));
+    if (Number.isNaN(height) || height === 0) {
+      height = parseInteger(mapString(row, "height"));
+    }
+    if (Number.isNaN(height) || height === 0) {
+      height = parseInteger(mapString(row, "vheight"));
+    }
+    if (Number.isNaN(height)) {
+      height = 0;
+    }
+    let size = parseInteger(mapString(metaRow, "size"));
+    if (Number.isNaN(size)) {
+      size = 0;
+    }
+    const mainUrl = playAddress(row.main_url, seed);
+    if (mainUrl === "") {
+      continue;
+    }
+    const backups = [];
+    for (const key of ["backup_url", "backup_url_1", "backup_url_2", "backup_url_3", "BackupPlayUrl", "backup_url_list"]) {
+      for (const address of playAddresses(row[key], seed)) {
+        if (address !== mainUrl && backups.indexOf(address) < 0) {
+          backups.push(address);
+        }
+      }
+    }
+    const spadeA = firstNonEmpty(mapString(enc, "spade_a"), mapString(row, "spade_a"));
+    const encrypted = mapFlag(enc.encrypt) || mapFlag(row.encrypt);
+    out.push({ definition, codec, width, height, size, mainUrl, backupUrls: backups, encrypted, spadeA });
+  }
+  return out;
+}
+
+function isH264Codec(codec) {
+  const text = String(codec || "").toLowerCase().trim();
+  return text === "h264" || text === "avc" || text === "avc1" || text.includes("h.264");
+}
+
+function isH265Codec(codec) {
+  const text = String(codec || "").toLowerCase().trim();
+  return text === "h265" || text === "hevc" || text.includes("h.265");
+}
+
+function isBytevc2Codec(codec) {
+  const text = String(codec || "").toLowerCase().trim();
+  return text.includes("bytevc") || text.includes("bvc") || text.includes("vvc");
+}
+
+function codecRank(codec) {
+  if (isH264Codec(codec)) {
+    return 0;
+  }
+  if (isH265Codec(codec)) {
+    return 1;
+  }
+  if (isBytevc2Codec(codec)) {
+    return 3;
+  }
+  return 2;
+}
+
+function gearShortSide(gear) {
+  if (gear.width === 0) {
+    return gear.height;
+  }
+  if (gear.height === 0) {
+    return gear.width;
+  }
+  return Math.min(gear.width, gear.height);
+}
+
+function gearQuality(gear) {
+  const definition = parseInteger((String(gear.definition || "").match(/[0-9]+/) || [""])[0]);
   if (!Number.isNaN(definition) && definition > 0) {
     return definition;
   }
-  const width = parseInteger(mapString(meta, "vwidth"));
-  if (!Number.isNaN(width) && width > 0 && (Number.isNaN(height) || height === 0 || width < height)) {
-    return width;
-  }
-  return Number.isNaN(height) ? 0 : height;
+  return gearShortSide(gear);
 }
 
-function isHevc(codec) {
-  const text = String(codec || "").toLowerCase().trim();
-  return ["h265", "hevc", "h266", "vvc"].some((name) => text.includes(name));
+function betterGear(candidate, current) {
+  if (current === null) {
+    return true;
+  }
+  const left = gearShortSide(candidate);
+  const right = gearShortSide(current);
+  if (left !== right) {
+    return left > right;
+  }
+  return codecRank(candidate.codec) < codecRank(current.codec);
 }
 
-function decodeVideoModel(raw) {
-  if (isRecord(raw)) {
-    return raw;
-  }
-  if (typeof raw !== "string") {
-    return null;
-  }
-  const encoded = raw.trim();
-  if (encoded === "" || encoded.length > 8 * 1024 * 1024) {
-    return null;
-  }
-  const decoded = decodeBase64Strict(encoded);
-  if (decoded !== null && decoded.length > 0) {
-    const model = parseVideoModelJson(utf8Text(decoded));
-    if (model !== null) {
-      return model;
-    }
-  }
-  return parseVideoModelJson(encoded);
-}
-
-function parseVideoModelJson(text) {
-  try {
-    const value = parseJson(text);
-    return isRecord(value) ? value : null;
-  } catch (error) {
-    return null;
-  }
-}
-
-function videoModelVariants(model) {
-  let rows = anyList(model.video_list);
-  if (rows.length === 0 && isRecord(model.video_list)) {
-    rows = Object.keys(model.video_list)
-      .sort()
-      .map((key) => model.video_list[key]);
-  }
-  return rows.filter((row) => isRecord(row));
-}
-
-function selectAppMedia(model) {
-  const variants = videoModelVariants(model);
-  const duration = parseFloatValue(mapString(model, "video_duration", "duration"));
-  let keyError = null;
-  const choices = [];
-  for (const variant of variants) {
-    const meta = nestedMap(variant, "video_meta");
-    const codec = firstNonEmpty(mapString(meta, "codec_type"), mapString(variant, "codec_type")).toLowerCase();
-    if (codec === "bytevc2" || mapString(variant, "gear_des_key").toLowerCase().includes("bytevc2")) {
+/* 与 lvguo-core pick_gear 一致：优先 1080 以内的 H.264，其次同档最优 */
+function pickGear(gears, limit) {
+  const maxSide = limit > 0 ? limit : 1080;
+  let h264 = null;
+  let best = null;
+  for (const gear of gears) {
+    if (isBytevc2Codec(gear.codec)) {
       continue;
     }
-    const addresses = mediaAddresses(variant);
-    if (addresses.length === 0) {
+    const side = gearShortSide(gear);
+    if (side <= 0 || side > maxSide) {
+      continue;
+    }
+    if (isH264Codec(gear.codec) && betterGear(gear, h264)) {
+      h264 = gear;
+    }
+    if (betterGear(gear, best)) {
+      best = gear;
+    }
+  }
+  return h264 !== null ? h264 : best;
+}
+
+function mergePlayGears(primary, secondary) {
+  const index = {};
+  const out = [];
+  for (const gear of primary.concat(secondary)) {
+    let key = gear.definition;
+    if (key === "") {
+      key = gear.width + "x" + gear.height;
+    }
+    if (key === "" || key === "0x0") {
+      key = gear.mainUrl;
+    }
+    if (Object.prototype.hasOwnProperty.call(index, key)) {
+      const at = index[key];
+      if (codecRank(gear.codec) < codecRank(out[at].codec)) {
+        out[at] = gear;
+      }
+    } else {
+      index[key] = out.length;
+      out.push(gear);
+    }
+  }
+  return out;
+}
+
+function selectAppMedia(gears, durationMs) {
+  let keyError = null;
+  const choices = [];
+  for (const gear of gears) {
+    if (isBytevc2Codec(gear.codec)) {
+      continue;
+    }
+    if (!isHttpAddress(gear.mainUrl)) {
       continue;
     }
     const media = {
       referer: mediaReferer,
-      durationMs: Number.isNaN(duration) ? 0 : Math.round(duration * 1000),
+      durationMs: Number.isNaN(durationMs) || durationMs < 0 ? 0 : durationMs,
     };
-    const encryption = nestedMap(variant, "encrypt_info");
-    if (
-      mapString(encryption, "spade_a") !== "" ||
-      (encryption !== null && encryption.encrypt === true) ||
-      mapString(encryption, "encryption_method") === "cenc-aes-ctr"
-    ) {
+    if (gear.encrypted || gear.spadeA !== "") {
       try {
-        media.cencKey = base64Encode(contentKey(mapString(encryption, "spade_a")));
+        media.cencKey = base64Encode(contentKey(gear.spadeA));
       } catch (error) {
         keyError = error;
         continue;
       }
     }
-    media.quality = variantHeight(meta);
-    let score = media.quality * 10;
-    if (codec.startsWith("h264") || codec.startsWith("avc")) {
-      score++;
-    }
-    for (const address of addresses) {
-      choices.push({ media: Object.assign({}, media, { url: address }), score });
-    }
+    media.quality = gearQuality(gear);
+    const score = media.quality * 10 + (isH264Codec(gear.codec) ? 1 : 0);
+    choices.push({ media: Object.assign({}, media, { url: gear.mainUrl }), score });
   }
   if (choices.length === 0) {
     if (keyError !== null) {
@@ -2889,64 +3179,241 @@ function selectAppMedia(model) {
     throw new Error("红果 App 未返回兼容的媒体，已跳过不支持的编码");
   }
   const sorted = stableSort(choices, (left, right) => right.score - left.score);
-  const selected = Object.assign({}, sorted[0].media);
+  const preferred = pickGear(gears, 1080);
+  let selectedChoice = sorted[0];
+  if (preferred !== null) {
+    for (const choice of sorted) {
+      if (choice.media.url === preferred.mainUrl) {
+        selectedChoice = choice;
+        break;
+      }
+    }
+  }
+  const selected = Object.assign({}, selectedChoice.media);
   selected.variants = sorted.map((choice) => choice.media);
   return selected;
 }
 
-function playbackModelOf(result, videoID) {
-  const data = nestedMap(result, "data");
+function playModelOf(envelope, videoID) {
+  const data = nestedMap(envelope, "data");
   if (data === null) {
-    throw new Error("红果 App 接口未返回数据");
+    throw new Error("红果播放接口未返回数据");
   }
   let scope = data;
   const typed = nestedMap(data, "1004");
   if (typed !== null) {
     scope = typed;
   }
-  const entry = nestedMap(scope, videoID);
-  if (entry === null) {
-    throw new Error("红果 App 未返回该集的播放信息");
+  const modelData = playJsonValue(data.video_model_data);
+  if (modelData !== null) {
+    scope = modelData;
   }
-  if (entry.video_model !== undefined) {
-    const decoded = decodeVideoModel(entry.video_model);
-    if (decoded !== null) {
-      return decoded;
-    }
+  const node = isRecord(scope[videoID]) ? scope[videoID] : null;
+  let model = node === null ? null : playJsonValue(node.video_model);
+  if (model === null && node !== null && node.video_list !== undefined && node.video_list !== null) {
+    model = node;
   }
-  if (Array.isArray(entry.video_list) && entry.video_list.length > 0) {
-    return { video_list: entry.video_list, video_duration: entry.video_duration, duration: entry.duration };
+  if (model === null) {
+    model = playJsonValue(scope.video_model);
   }
-  throw new Error("红果 App 未返回该集的播放信息");
+  if (model === null && scope.video_list !== undefined && scope.video_list !== null) {
+    model = scope;
+  }
+  if (model === null) {
+    throw new Error("红果未返回该集的播放模型");
+  }
+  const duration = parseFloatValue(mapString(model, "video_duration", "duration"));
+  return { model, durationMs: Number.isNaN(duration) ? 0 : Math.round(duration * 1000) };
 }
 
-function videoModelOf(result, videoID) {
-  let data = nestedMap(result, "data");
-  if (data === null || Object.keys(data).length === 0) {
-    data = result;
-  }
-  const entry = nestedMap(data, videoID);
-  const candidates = [
-    entry === null ? undefined : entry.video_model,
-    data.video_model,
-    nestedMap(data, "video_data") === null ? undefined : nestedMap(data, "video_data").video_model,
-  ];
-  for (const candidate of candidates) {
-    const model = decodeVideoModel(candidate);
-    if (model !== null && Object.keys(model).length > 0) {
-      return model;
+function extractFallbackApi(value) {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text === "") {
+      return "";
     }
+    if (text[0] === "{" || text[0] === "[") {
+      try {
+        const parsed = parseJson(text);
+        const inner = extractFallbackApi(parsed);
+        if (inner !== "") {
+          return inner;
+        }
+      } catch (error) {
+        /* 当作普通地址 */
+      }
+    }
+    return text;
   }
-  if (entry !== null && anyList(entry.video_list).length > 0) {
-    return entry;
+  if (Array.isArray(value)) {
+    return value.length > 0 ? extractFallbackApi(value[0]) : "";
   }
-  if (anyList(data.video_list).length > 0) {
-    return { video_list: data.video_list, video_duration: data.video_duration, duration: data.duration };
+  if (isRecord(value)) {
+    return value.fallback_api === undefined ? "" : extractFallbackApi(value.fallback_api);
   }
-  throw new Error("红果 App 播放信息格式异常");
+  return "";
 }
 
-function playbackPayload(videoID) {
+function fallbackCodecUrl(raw, codec) {
+  const parts = String(raw).split("?");
+  const base = parts[0];
+  const query = parts.length > 1 ? parts[1] : "";
+  const kept = [];
+  for (const part of query.split("&")) {
+    if (part === "") {
+      continue;
+    }
+    const name = part.split("=")[0];
+    if (name === "codec_type" || name === "force_codec") {
+      continue;
+    }
+    kept.push(part);
+  }
+  kept.push(codec);
+  return base + "?" + kept.join("&");
+}
+
+function fetchPlayFallback(raw) {
+  const address = String(raw === null || raw === undefined ? "" : raw).trim();
+  if (address === "") {
+    throw new Error("红果播放备用源地址为空");
+  }
+  if (!/^https:\/\//i.test(address)) {
+    throw new Error("红果播放备用源地址无效");
+  }
+  const parsed = host.parseUrl(address);
+  const hostname = String(parsed.hostname || "").toLowerCase();
+  if (!(hostname.endsWith(".fqnovel.com") || hostname.endsWith(".snssdk.com"))) {
+    throw new Error("红果播放备用源域名不受支持");
+  }
+  const response = host.fetch({
+    method: "GET",
+    url: address,
+    headers: { "User-Agent": fallbackUserAgent, Accept: "application/json" },
+    limit: 8 * 1024 * 1024,
+    timeoutMs: 20000,
+    followRedirects: true,
+    anyStatus: true,
+  });
+  if (response.status !== 200) {
+    throw new Error("红果播放备用源 HTTP " + response.status);
+  }
+  const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
+  if (text.replace(/\s+/g, "") === "") {
+    throw new Error("红果播放备用源未返回数据");
+  }
+  let outer;
+  try {
+    outer = parseJson(text);
+  } catch (error) {
+    throw new Error("红果播放备用源返回格式异常");
+  }
+  let model = nestedMap(outer, "video_info", "data");
+  if (model === null) {
+    model = nestedMap(outer, "data");
+  }
+  if (model === null) {
+    throw new Error("红果播放备用源缺少视频信息");
+  }
+  let seed = new Uint8Array(0);
+  const seedText = mapString(model, "key_seed");
+  if (seedText !== "") {
+    const decoded = decodePlayBase64(seedText);
+    if (decoded === null) {
+      throw new Error("红果播放备用源密钥无效");
+    }
+    seed = decoded;
+  }
+  return { model, seed };
+}
+
+function onlyBytevc2Rows(rows) {
+  if (rows.length === 0) {
+    return false;
+  }
+  for (const row of rows) {
+    const meta = playJsonValue(row.video_meta);
+    const codec = firstNonEmpty(mapString(meta, "codec_type"), mapString(row, "codec_type"));
+    if (!isBytevc2Codec(codec)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function fetchCompatibleFallback(raw) {
+  const codecs = ["codec_type=1&force_codec=h264", "codec_type=1", "codec_type=3", "codec_type=0&force_codec=h264"];
+  let fallback = null;
+  let lastError = null;
+  for (const codec of codecs) {
+    try {
+      const source = fetchPlayFallback(fallbackCodecUrl(raw, codec));
+      const rows = playRowsOf(source.model.video_list);
+      if (rows.length > 0 && !onlyBytevc2Rows(rows)) {
+        return source;
+      }
+      if (rows.length > 0) {
+        fallback = source;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  try {
+    const source = fetchPlayFallback(raw);
+    if (playRowsOf(source.model.video_list).length > 0) {
+      return source;
+    }
+  } catch (error) {
+    lastError = error;
+  }
+  if (fallback !== null) {
+    return fallback;
+  }
+  throw lastError === null ? new Error("红果播放备用源不可用") : lastError;
+}
+
+function parsePlayGears(envelope, videoID) {
+  const entry = playModelOf(envelope, videoID);
+  const direct = playGearRows(entry.model, new Uint8Array(0));
+  let fallbackRows = [];
+  const fallbackApi = extractFallbackApi(entry.model.fallback_api);
+  if (fallbackApi !== "") {
+    try {
+      const source = fetchCompatibleFallback(fallbackApi);
+      fallbackRows = playGearRows(source.model, source.seed);
+    } catch (error) {
+      if (direct.length === 0) {
+        throw new Error("红果播放备用源不可用：" + message(error));
+      }
+    }
+  }
+  let gears = mergePlayGears(direct, fallbackRows);
+  if (gears.some((gear) => !isBytevc2Codec(gear.codec) && gear.mainUrl !== "")) {
+    gears = gears.filter((gear) => !isBytevc2Codec(gear.codec));
+  }
+  if (gears.length === 0) {
+    throw new Error("红果播放模型没有可用视频源");
+  }
+  return { gears, durationMs: entry.durationMs };
+}
+
+function playPayloadSingle(videoID) {
+  return JSON.stringify({
+    biz_param: {
+      detail_page_version: 0,
+      device_level: 1,
+      need_all_video_definition: true,
+      need_mp4_align: false,
+      use_os_player: false,
+      use_server_dns: false,
+      video_platform: 3,
+    },
+    video_id: videoID,
+  });
+}
+
+function playPayloadMulti(videoID) {
   return JSON.stringify({
     biz_param: {
       detail_page_version: 0,
@@ -2966,13 +3433,12 @@ function playbackPayload(videoID) {
   });
 }
 
-function playbackQuery(deviceID, installID) {
-  return [
+function playQueryOf(device) {
+  const params = [
     { key: "device_platform", value: "android" },
     { key: "os", value: "android" },
     { key: "ssmix", value: "a" },
-    { key: "_rticket", value: "0" },
-    { key: "cdid", value: deviceID },
+    { key: "cdid", value: device.cdid },
     { key: "channel", value: "vivo_8662_64" },
     { key: "aid", value: "8662" },
     { key: "app_name", value: "novelread" },
@@ -2996,24 +3462,373 @@ function playbackQuery(deviceID, installID) {
     { key: "player_so_load", value: "1" },
     { key: "is_android_pad_screen", value: "0" },
     { key: "rom_version", value: "V417IR+release-keys" },
-    { key: "iid", value: installID },
-    { key: "device_id", value: deviceID },
+    { key: "iid", value: device.installId },
+    { key: "device_id", value: device.deviceId },
   ];
+  if (device.egdi !== "") {
+    params.push({ key: "klink_egdi", value: device.egdi });
+  }
+  return params;
 }
 
-function playbackRequest(videoID, nowMs) {
-  const registerError = ensureDevice(false, "");
-  if (registerError !== null) {
-    throw registerError;
+function playRouteEndpoint(route) {
+  if (route === "single") {
+    return playBaseUrl + "/novel/player/video_model/v1/";
+  }
+  if (route === "dynamic") {
+    return playBaseUrl + paths.playModel;
+  }
+  if (route === "legacy") {
+    return playBaseUrl + "/novel/player/multi_video_model/v1/";
+  }
+  return playBaseUrl + "/reading/bookapi/video_tab/multi_video_model/v1/";
+}
+
+function playRoutePayload(route, videoID) {
+  return route === "single" ? playPayloadSingle(videoID) : playPayloadMulti(videoID);
+}
+
+/* ------------------------------------------------ 播放设备身份（独立于目录设备） */
+
+const playbackDeviceCache = { loaded: false, value: null };
+const playbackFallbackCdid = { value: "" };
+let playbackRegisterPausedUntil = 0;
+let playbackRegisterPauseError = null;
+
+function loadPlaybackDevice() {
+  if (!playbackDeviceCache.loaded) {
+    playbackDeviceCache.loaded = true;
+    let saved = null;
+    try {
+      saved = host.cacheGet("hongguo:play-device");
+    } catch (error) {
+      saved = null;
+    }
+    if (typeof saved === "string" && saved !== "") {
+      try {
+        saved = parseJson(saved);
+      } catch (error) {
+        saved = null;
+      }
+    }
+    if (
+      isRecord(saved) &&
+      numericPattern.test(String(saved.deviceId || "")) &&
+      numericPattern.test(String(saved.installId || ""))
+    ) {
+      playbackDeviceCache.value = {
+        deviceId: String(saved.deviceId),
+        installId: String(saved.installId),
+        cdid: String(saved.cdid || ""),
+        openudid: String(saved.openudid || ""),
+        egdi: String(saved.egdi || ""),
+        expiresAt: parseInteger(saved.expiresAt) || 0,
+      };
+    }
+  }
+  return playbackDeviceCache.value;
+}
+
+function savePlaybackDevice(device) {
+  playbackDeviceCache.loaded = true;
+  playbackDeviceCache.value = device;
+  try {
+    host.cacheSet("hongguo:play-device", JSON.stringify(device), 0);
+  } catch (error) {
+    /* 缓存写不进去只影响下次是否重新注册 */
+  }
+}
+
+function playbackDerivedKey(seed) {
+  return host.sha512(concatBytes(host.sha512(seed), hexToBytes(playSeedSaltHex)));
+}
+
+/* 移植 lvguo-core passport_tt_encrypt：gzip + sha512 校验 + AES-128-CBC */
+function sealPlaybackBody(plain, seed) {
+  const packed = copyBytes(host.gzip(plain));
+  const gzipHeader = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+  for (let index = 0; index < gzipHeader.length && index < packed.length; index++) {
+    packed[index] = gzipHeader[index];
+  }
+  const derived = playbackDerivedKey(seed);
+  const sealed = copyBytes(
+    host.aesCbcEncrypt(
+      copyBytes(derived.subarray(0, 16)),
+      copyBytes(derived.subarray(16, 32)),
+      padPkcs7(concatBytes(host.sha512(packed), packed)),
+    ),
+  );
+  return concatBytes([0x74, 0x63, 5, 0x10, 0, 0], seed, sealed);
+}
+
+function openPlaybackBody(raw) {
+  if (raw.length < 118 || (raw.length - 38) % 16 !== 0) {
+    throw new Error("红果播放设备注册响应无效");
+  }
+  const seed = copyBytes(raw.subarray(6, 38));
+  const derived = playbackDerivedKey(seed);
+  let plain;
+  try {
+    plain = copyBytes(
+      host.aesCbcDecrypt(
+        copyBytes(derived.subarray(0, 16)),
+        copyBytes(derived.subarray(16, 32)),
+        copyBytes(raw.subarray(38)),
+      ),
+    );
+  } catch (error) {
+    throw new Error("红果播放设备注册响应无法解密");
+  }
+  const body = pkcs7Unpad(plain);
+  if (body.length < 64) {
+    throw new Error("红果播放设备注册响应无效");
+  }
+  if (bytesToHex(copyBytes(host.sha512(copyBytes(body.subarray(64))))) !== bytesToHex(body.subarray(0, 64))) {
+    throw new Error("红果播放设备注册响应校验失败");
+  }
+  try {
+    return copyBytes(host.gunzip(copyBytes(body.subarray(64))));
+  } catch (error) {
+    throw new Error("红果播放设备注册响应解压失败");
+  }
+}
+
+function registerPlaybackDevice() {
+  const cdid = uuidLike();
+  const clientudid = uuidLike();
+  const openudid = randomHex(8);
+  const stamp = Date.now();
+  const header = {
+    aid: 8662,
+    access: "wifi",
+    app_version: "7.3.9.32",
+    app_version_minor: "7.3.9.32",
+    channel: "xiaomi_8662_64",
+    device_brand: "Xiaomi",
+    device_manufacturer: "Xiaomi",
+    device_model: "23127PN0CC",
+    device_category: "phone",
+    device_platform: "android",
+    os: "Android",
+    os_api: 34,
+    os_version: "14",
+    density_dpi: 460,
+    display_density: "xxxhdpi",
+    resolution: "2670x1200",
+    language: "zh",
+    timezone: 8,
+    tz_name: "Asia/Shanghai",
+    tz_offset: 28800,
+    region: "CN",
+    package: "com.phoenix.read",
+    version_code: 73932,
+    manifest_version_code: 73932,
+    update_version_code: 73932,
+    apk_first_install_time: stamp,
+    cdid: cdid,
+    clientudid: clientudid,
+    openudid: openudid,
+    cpu_abi: "arm64-v8a",
+    display_name: "红果免费短剧",
+    sdk_version: "3.7.2",
+    sdk_target_version: 29,
+    sdk_flavor: "china",
+    guest_mode: 0,
+    is_system_app: 0,
+    not_request_sender: 0,
+    oaid_may_support: true,
+    ipv6_list: [],
+    sim_serial_number: [],
+    device_id: "0",
+    install_id: "0",
+    req_id: clientudid,
+    oaid: {
+      req_id: cdid,
+      hw_id_version_code: "0",
+      take_ms: "6",
+      is_track_limited: "false",
+      query_times: "1",
+      id: cdid,
+      time: String(stamp - 200),
+    },
+    custom: { is_android_fold: 0, filter_warn: 0, web_ua: "", is_android_pad: 0, client_ipv4: "" },
+  };
+  const payload = JSON.stringify({ magic_tag: "ss_app_log", header: header, _gen_time: stamp });
+  const body = sealPlaybackBody(utf8Bytes(payload), randomBytes(32));
+  const ts = Math.floor(stamp / 1000) >>> 0;
+  const query = {
+    channel: "xiaomi_8662_64",
+    cdid: cdid,
+    openudid: openudid,
+    version_code: "73932",
+    version_name: "7.3.9.32",
+    device_platform: "android",
+    os: "android",
+    ssmix: "a",
+    device_type: "23127PN0CC",
+    device_brand: "Xiaomi",
+    language: "zh",
+    os_api: "34",
+    os_version: "14",
+    manifest_version_code: "73932",
+    resolution: "1200*2670",
+    dpi: "460",
+    update_version_code: "73932",
+    host_abi: "arm64-v8a",
+    dragon_device_type: "phone",
+    pv_player: "73932",
+    compliance_status: "0",
+    need_personal_recommend: "1",
+    player_so_load: "1",
+    is_android_pad_screen: "0",
+    tt_data: "a",
+    ts: String(ts),
+    _rticket: String(stamp),
+    package: "com.phoenix.read",
+  };
+  const encoded = queryString(query);
+  const nonceBytes = randomBytes(2);
+  const nonce = (nonceBytes[0] | (nonceBytes[1] << 8)) & 0xffff;
+  const headers = {
+    "User-Agent": playRegisterUserAgent,
+    "Content-Type": "application/octet-stream;tt-data=a",
+    Accept: "application/json; charset=utf-8,application/x-protobuf",
+    "Content-Encoding": "gzip",
+    "X-Tt-Request-Tag": "t=0;n=1",
+    "Log-Encode-Type": "gzip",
+    Lc: "102",
+    "Sdk-Version": "2",
+    "Passport-Sdk-Version": "60755",
+    "Passport-Sdk-Settings": "device_transfer_s_0,device_transfer_ab_1",
+    "X-SS-DP": "8662",
+    "X-Vc-Bdturing-Sdk-Version": "4.0.3.cn",
+    "X-Tt-Store-Region": "cn",
+    "X-Tt-Store-Region-Src": "did",
+    "X-Khronos": String(ts),
+    "X-Argus": base64Encode(u32le(ts)),
+    "X-SS-Req-Ticket": String(stamp),
+    "X-SS-STUB": bytesToHex(md5Bytes(body)),
+    "X-Gorgon": v5Gorgon(encoded, body, ts, nonce),
+  };
+  let response;
+  try {
+    response = host.fetch({
+      method: "POST",
+      url: playRegisterUrl + "?" + encoded,
+      headers: headers,
+      body: body,
+      binary: true,
+      limit: 256 * 1024,
+      timeoutMs: 20000,
+      followRedirects: true,
+      anyStatus: true,
+    });
+  } catch (error) {
+    throw new Error("红果播放设备注册失败：" + message(error));
+  }
+  if (response.status !== 200) {
+    throw new Error("红果播放设备注册 HTTP " + response.status);
+  }
+  let raw = typeof response.body === "string" ? utf8Bytes(response.body) : copyBytes(response.body);
+  if (raw.length >= 6 && raw[0] === 0x74 && raw[1] === 0x63 && raw[2] === 5 && raw[3] === 0x10) {
+    raw = openPlaybackBody(raw);
+  }
+  let result;
+  try {
+    result = parseJson(utf8Text(raw));
+  } catch (error) {
+    throw new Error("红果播放设备注册返回格式异常");
+  }
+  if (!isRecord(result)) {
+    throw new Error("红果播放设备注册返回格式异常");
+  }
+  const deviceId = mapString(result, "device_id_str", "device_id");
+  const installId = mapString(result, "install_id_str", "install_id");
+  if (!numericPattern.test(deviceId) || !numericPattern.test(installId) || deviceId === "0" || installId === "0") {
+    throw new Error("红果播放设备注册未返回有效身份");
+  }
+  const device = {
+    deviceId: deviceId,
+    installId: installId,
+    cdid: cdid,
+    openudid: openudid,
+    egdi: firstNonEmpty(mapString(result, "klink_egdi"), mapString(result, "egdi")),
+    expiresAt: Date.now() + playDeviceTtlMs,
+  };
+  try {
+    host.fetch({
+      method: "GET",
+      url:
+        playAlertUrl +
+        "?aid=8662&app_name=novelread&channel=xiaomi_8662_64&device_id=" +
+        encodeURIComponent(deviceId) +
+        "&iid=" +
+        encodeURIComponent(installId) +
+        "&device_platform=android&os=android&version_code=73932&version_name=7.3.9.32&_rticket=" +
+        Date.now(),
+      headers: { "User-Agent": playRegisterUserAgent },
+      limit: 64 * 1024,
+      timeoutMs: 8000,
+      followRedirects: true,
+      anyStatus: true,
+    });
+  } catch (error) {
+    /* 激活失败不影响注册结果 */
+  }
+  return device;
+}
+
+function playbackFallbackDevice() {
+  try {
+    ensureDevice(false, "");
+  } catch (error) {
+    /* 目录设备注册失败时仍尝试已保存的设备号 */
   }
   const state = loadState();
-  if (state.deviceId === "" || state.installId === "") {
-    throw new Error("红果设备标识缺失");
+  if (!numericPattern.test(String(state.deviceId || "")) || !numericPattern.test(String(state.installId || ""))) {
+    return null;
   }
-  const payload = playbackPayload(videoID);
-  const body = new Uint8Array(host.gzip(utf8Bytes(payload)));
-  const signed = v5SignPlayback(playBaseUrl + paths.playModel, playbackQuery(state.deviceId, state.installId), body, nowMs);
+  if (playbackFallbackCdid.value === "") {
+    playbackFallbackCdid.value = uuidLike();
+  }
+  return {
+    deviceId: String(state.deviceId),
+    installId: String(state.installId),
+    cdid: playbackFallbackCdid.value,
+    openudid: "",
+    egdi: "",
+    expiresAt: Date.now() + 5 * minuteMs,
+  };
+}
 
+function playbackIdentity(force) {
+  const now = Date.now();
+  const cached = loadPlaybackDevice();
+  if (!force && cached !== null && cached.expiresAt > now) {
+    return cached;
+  }
+  if (now >= playbackRegisterPausedUntil) {
+    try {
+      const device = registerPlaybackDevice();
+      savePlaybackDevice(device);
+      playbackRegisterPausedUntil = 0;
+      playbackRegisterPauseError = null;
+      return device;
+    } catch (error) {
+      playbackRegisterPausedUntil = Date.now() + playRegisterPauseMs;
+      playbackRegisterPauseError = error;
+    }
+  }
+  const fallback = playbackFallbackDevice();
+  if (fallback !== null) {
+    return fallback;
+  }
+  throw new Error("红果播放设备不可用：" + message(playbackRegisterPauseError));
+}
+
+function playRequest(device, endpoint, payloadText) {
+  const body = new Uint8Array(host.gzip(utf8Bytes(payloadText)));
+  const signed = v5SignPlayback(endpoint, playQueryOf(device), body, Date.now());
   const response = host.fetch({
     method: "POST",
     url: signed.url,
@@ -3025,79 +3840,162 @@ function playbackRequest(videoID, nowMs) {
       },
       signed.headers,
     ),
-    body,
+    body: body,
     limit: 8 * 1024 * 1024,
     timeoutMs: 20000,
     followRedirects: true,
     anyStatus: true,
   });
-
-  const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
   if (response.status !== 200) {
     throw new Error("红果播放接口 HTTP " + response.status);
   }
-  if (text === "") {
-    throw new Error("红果 App 接口未返回有效数据");
+  const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
+  if (text.replace(/\s+/g, "") === "") {
+    throw new Error(playEmptyMessage);
   }
   let result;
   try {
     result = parseJson(text);
   } catch (error) {
-    throw new Error("红果 App 接口返回格式异常");
+    throw new Error("红果播放接口返回格式异常");
   }
   if (!isRecord(result)) {
-    throw new Error("红果 App 接口返回格式异常");
+    throw new Error("红果播放接口返回格式异常");
+  }
+  const code = mapString(result, "code", "Code");
+  if (code !== "" && code !== "0") {
+    throw new Error("红果播放接口错误码 " + truncate(code, 20));
   }
   return result;
 }
 
-function playbackFallbacks(videoID) {
-  return [
-    {
-      path: paths.playModel,
-      payload: {
-        biz_param: {
-          detail_page_version: 0,
-          device_level: 4,
-          disable_digg_stat: false,
-          need_all_video_definition: true,
-          need_mp4_align: false,
-          use_os_player: false,
-          use_server_dns: false,
-          video_platform: 1024,
-        },
-        dr_scene: "player",
-        mixed_video_id_map: { [videoID]: [videoID] },
-      },
-    },
-    {
-      path: paths.playModel,
-      payload: { video_id: videoID, biz_param: { need_all_video_definition: true } },
-    },
-  ];
+function playVideoTabRequest(device, videoID) {
+  const params = playQueryOf(device).concat([
+    { key: "video_id", value: videoID },
+    { key: "video_id_type", value: "0" },
+    { key: "device_level", value: "1" },
+    { key: "need_all_video_definition", value: "1" },
+    { key: "need_mp4_align", value: "0" },
+    { key: "use_os_player", value: "0" },
+    { key: "video_platform", value: "1024" },
+    { key: "source", value: "0" },
+    { key: "from_video_id", value: "" },
+  ]);
+  const signed = v5SignPlayback(playRouteEndpoint("videotab"), params, null, Date.now());
+  const headers = { "User-Agent": videoTabUserAgent, Accept: "application/json" };
+  for (const name of Object.keys(signed.headers)) {
+    const lower = name.toLowerCase();
+    if (lower === "content-type" || lower === "x-ss-stub") {
+      continue;
+    }
+    headers[name] = signed.headers[name];
+  }
+  const response = host.fetch({
+    method: "GET",
+    url: signed.url,
+    headers: headers,
+    limit: 8 * 1024 * 1024,
+    timeoutMs: 20000,
+    followRedirects: true,
+    anyStatus: true,
+  });
+  if (response.status !== 200) {
+    throw new Error("红果播放接口 HTTP " + response.status);
+  }
+  const text = typeof response.body === "string" ? response.body : utf8Text(response.body);
+  if (text.replace(/\s+/g, "") === "") {
+    throw new Error(playEmptyMessage);
+  }
+  let result;
+  try {
+    result = parseJson(text);
+  } catch (error) {
+    throw new Error("红果播放接口返回格式异常");
+  }
+  if (!isRecord(result)) {
+    throw new Error("红果播放接口返回格式异常");
+  }
+  const code = mapString(result, "code", "Code");
+  if (code !== "" && code !== "0") {
+    throw new Error("红果播放接口错误码 " + truncate(code, 20));
+  }
+  return result;
+}
+
+function fetchPlayRoute(route, videoID) {
+  let device = playbackIdentity(false);
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (route === "videotab") {
+        return playVideoTabRequest(device, videoID);
+      }
+      const result = playRequest(device, playRouteEndpoint(route), playRoutePayload(route, videoID));
+      if (route === "single") {
+        /* single 直接把本集模型放在 data 下，这里补成 {data:{vid:model}} 统一解析 */
+        const data = nestedMap(result, "data");
+        if (data === null) {
+          throw new Error("红果播放接口未返回数据");
+        }
+        const wrapped = { code: 0, data: {} };
+        wrapped.data[videoID] = data;
+        return wrapped;
+      }
+      return result;
+    } catch (error) {
+      lastError = error;
+      /* 服务端对刚注册的设备可能返回空包：强制换一个播放身份再试一次 */
+      if (attempt === 0 && message(error) === playEmptyMessage) {
+        try {
+          device = playbackIdentity(true);
+          continue;
+        } catch (refreshError) {
+          throw error;
+        }
+      }
+      throw error;
+    }
+  }
+  throw lastError === null ? new Error("红果播放接口暂不可用") : lastError;
+}
+
+const playRouteOrder = ["single", "dynamic", "videotab", "legacy"];
+const lastPlayRoute = { route: "", at: 0 };
+
+/* 记住最近一次成功的路由，10 分钟内优先复用（与 lvguo-core 一致） */
+function orderedPlayRoutes() {
+  const routes = playRouteOrder.slice();
+  if (lastPlayRoute.route !== "" && Date.now() - lastPlayRoute.at < 10 * minuteMs) {
+    const index = routes.indexOf(lastPlayRoute.route);
+    if (index > 0) {
+      routes.splice(index, 1);
+      routes.unshift(lastPlayRoute.route);
+    }
+  }
+  return routes;
 }
 
 function resolveAppMedia(videoID, now) {
   if (!numericPattern.test(videoID)) {
     throw new Error("红果视频 ID 无效");
   }
-  try {
-    const result = playbackRequest(videoID, now);
-    return selectAppMedia(playbackModelOf(result, videoID));
-  } catch (error) {
-    /* 继续走目录接口的兜底请求 */
-  }
-  let lastError = null;
-  for (const request of playbackFallbacks(videoID)) {
+  const failures = [];
+  for (const route of orderedPlayRoutes()) {
     try {
-      const result = appRequest("POST", request.path, null, request.payload);
-      const model = videoModelOf(result, videoID);
-      return selectAppMedia(model);
+      const envelope = fetchPlayRoute(route, videoID);
+      const parsed = parsePlayGears(envelope, videoID);
+      if (!parsed.gears.some((gear) => !isBytevc2Codec(gear.codec) && isHttpAddress(gear.mainUrl))) {
+        throw new Error("没有兼容的直连视频");
+      }
+      const media = selectAppMedia(parsed.gears, parsed.durationMs);
+      lastPlayRoute.route = route;
+      lastPlayRoute.at = Date.now();
+      return media;
     } catch (error) {
-      lastError = error;
+      failures.push(route + "：" + message(error));
     }
   }
-  throw lastError === null ? new Error("红果 App 未返回播放信息") : lastError;
+  throw new Error("红果播放接口不可用（" + truncate(failures.join("；"), 160) + "）");
 }
 
 function resolveWebMedia(seriesID, videoID) {
