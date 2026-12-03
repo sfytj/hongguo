@@ -24,7 +24,7 @@
  *   3. 搜索未移植 provider_hongguo_search_seasons.go 的「季数补齐」：结果仍按
  *      标题相关度排序，只是同一部剧的多季可能分列。
  *   4. Go 的 goroutine/context 去重改为同进程缓存 + 顺序请求。
- *   5. 取流链路按 D:\My\code\core\src\upstream\content.rs 重写：
+ *   5. 取流链路按 D:\My\code\konglong-core-main\core\src\upstream\content.rs 重写：
  *      独立播放设备（log5-applog passport 加密注册 + klink_egdi）、
  *      videotab / single / dynamic / legacy 四路由回退（dynamic 与 legacy 的
  *      请求体按新版 MGetVideoModelV2 / GetVideoModel 区分）、空包换身份重试、
@@ -33,6 +33,8 @@
  *   6. 2026-12-02 上游新增设备风险标记位校验：X-Medusa 的 8 字节 flags 与
  *      X-Gorgon 的 2 字节标记位必须清零，V5 的 SDK 版本码统一为 0x040a0300，
  *      注册/取流/video_tab 统一用 74332 + PGT-AN10/HONOR/Android 12 设备画像。
+ *   7. X-Argus 设备环境字段 4 必须是 0x80e0d800（写成十进制近似值会被判异常）；
+ *      播放设备缓存带 profile 标记，画像变更后自动重新注册，避免沿用旧身份。
  *      原 Go 版只打 multi_video_model/player，服务端改版后经常返回空包。
  */
 
@@ -2094,7 +2096,7 @@ function playbackArgus(encoded, params, body, ts, nonce) {
   let device = [];
   device = appendBytesField(device, 1, utf8Bytes("NX551J"));
   device = appendVarint(device, 2, 8196);
-  device = appendVarint(device, 4, 2158626816);
+  device = appendVarint(device, 4, 0x80e0d800);
 
   let message = [];
   message = appendVarint(message, 1, 1077940818);
@@ -2890,6 +2892,8 @@ const videoTabUserAgent = playUserAgent;
 const fallbackUserAgent = "com.phoenix.read/71932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3;tt-ok/3.12.13.20)";
 const playDeviceTtlMs = 2 * 60 * minuteMs;
 const playRegisterPauseMs = 10 * minuteMs;
+/* 设备画像变更后必须重新注册：旧缓存身份(如 7.3.9.32/Xiaomi)会被上游判为异常 */
+const playDeviceProfileTag = "74332-pgt-an10";
 const playEmptyMessage = "红果播放接口未返回数据";
 
 function pkcs7Unpad(data) {
@@ -3680,6 +3684,7 @@ function loadPlaybackDevice() {
         cdid: String(saved.cdid || ""),
         openudid: String(saved.openudid || ""),
         egdi: String(saved.egdi || ""),
+        profile: String(saved.profile || ""),
         expiresAt: parseInteger(saved.expiresAt) || 0,
       };
     }
@@ -3911,6 +3916,7 @@ function registerPlaybackDevice() {
     cdid: cdid,
     openudid: openudid,
     egdi: firstNonEmpty(mapString(result, "klink_egdi"), mapString(result, "egdi")),
+    profile: playDeviceProfileTag,
     expiresAt: Date.now() + playDeviceTtlMs,
   };
   try {
@@ -3962,7 +3968,7 @@ function playbackFallbackDevice() {
 function playbackIdentity(force) {
   const now = Date.now();
   const cached = loadPlaybackDevice();
-  if (!force && cached !== null && cached.expiresAt > now) {
+  if (!force && cached !== null && cached.expiresAt > now && cached.profile === playDeviceProfileTag) {
     return cached;
   }
   if (now >= playbackRegisterPausedUntil) {
