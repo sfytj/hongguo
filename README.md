@@ -32,6 +32,8 @@ https://cdn.jsdelivr.net/gh/sfytj/hongguo@main/v1/modules/hongguo/latest.json
 
 ## 更新方式 A：只改 GitHub（推荐）
 
+> 仓库里已经发布 **1.1.1**，没有配置 Secret 也能被 App 直接拉取。配置 Secret 后，Action 才会自动签名并发布新版本；没配置时 Action 会跳过，不会报错。
+
 1. 在 GitHub 网页里编辑 `src/main.js`。
 2. 把 `src/manifest.json` 的 `version` 调大，例如 `1.1.1` → `1.1.2`。
 3. 提交。`publish-source` Action 会自动打包、签名，并把 `v1/modules/hongguo/` 提交回仓库。

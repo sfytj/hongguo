@@ -32,12 +32,26 @@ jobs:
       - name: Install cryptography
         run: pip install cryptography
 
+      - name: Check signing key
+        id: key
+        env:
+          SOURCE_SIGNING_KEY: ${{ secrets.SOURCE_SIGNING_KEY }}
+        run: |
+          if [ -z "$SOURCE_SIGNING_KEY" ]; then
+            echo "SOURCE_SIGNING_KEY is not configured; publishing skipped."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Sign module
+        if: steps.key.outputs.ok == 'true'
         env:
           SOURCE_SIGNING_KEY: ${{ secrets.SOURCE_SIGNING_KEY }}
         run: python tools/sign_source.py
 
       - name: Commit published files
+        if: steps.key.outputs.ok == 'true'
         run: |
           if git diff --quiet -- v1; then
             echo "no changes"
