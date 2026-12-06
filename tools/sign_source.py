@@ -37,6 +37,32 @@ def load_seed() -> bytes:
     raise SystemExit('缺少 SOURCE_SIGNING_KEY')
 
 
+def parts(value: str) -> tuple[int, ...]:
+    numbers = [int(part) for part in str(value).split('.')[:3] if part.isdigit()]
+    while len(numbers) < 3:
+        numbers.append(0)
+    return tuple(numbers)
+
+
+def latest_version() -> str:
+    path = ROOT / 'v1' / 'modules' / MODULE_ID / 'latest.json'
+    if not path.exists():
+        return '0.0.0'
+    try:
+        return str(json.loads(path.read_text(encoding='utf-8'))['apis'][str(API_VERSION)]['version'])
+    except (KeyError, ValueError, TypeError):
+        return '0.0.0'
+
+
+def next_version(source_version: str) -> str:
+    # 你手动把 manifest 版本调大就用你的；否则在当前已发布版本上自动 +1。
+    latest = latest_version()
+    if parts(source_version) > parts(latest):
+        return source_version
+    major, minor, patch = parts(latest)
+    return f'{major}.{minor}.{patch + 1}'
+
+
 def main() -> int:
     source = ROOT / 'src'
     manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
@@ -44,9 +70,10 @@ def main() -> int:
         raise SystemExit(f'模块 id 必须是 {MODULE_ID}')
     if manifest.get('api') != API_VERSION:
         raise SystemExit(f'模块 api 必须是 {API_VERSION}')
-    version = str(manifest.get('version', '')).strip()
-    if not version or not all(part.isdigit() for part in version.split('.')):
+    version = next_version(str(manifest.get('version', '0.0.0')).strip())
+    if not all(part.isdigit() for part in version.split('.')):
         raise SystemExit(f'版本号无效：{version}')
+    manifest['version'] = version
 
     code = (source / 'main.js').read_bytes()
     buffer = io.BytesIO()

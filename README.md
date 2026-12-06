@@ -30,14 +30,17 @@ https://cdn.jsdelivr.net/gh/sfytj/hongguo@main/v1/modules/hongguo/latest.json
 - 签名公钥（`dIhPBvgY/DiquuOM6i98368C9OHb8/7R/hncXNw+OWU=`）已经写死在 App 里，换公钥需要重新打包 App。
 - 公钥 SHA-256 指纹：`fa47b228f133412ad7a23ebce487afca9d48e7c28c3228ea63425adca0edc0e7`。
 
-## 更新方式 A：只改 GitHub（推荐）
+## 更新方式 A：只改 `src/main.js`（推荐）
 
+> **你只需要改 `src/main.js`。** 版本号会自动在当前已发布版本上 +1，zip 和 `latest.json` 由 Action 生成；不要手改 `v1/latest.json`，里面的 SHA-256 和签名对不上会被 App 拒绝。
+>
 > 仓库里已经发布 **1.1.1**，没有配置 Secret 也能被 App 直接拉取。配置 Secret 后，Action 才会自动签名并发布新版本；没配置时 Action 会跳过，不会报错。
 
-1. 在 GitHub 网页里编辑 `src/main.js`。
-2. 把 `src/manifest.json` 的 `version` 调大，例如 `1.1.1` → `1.1.2`。
-3. 提交。`publish-source` Action 会自动打包、签名，并把 `v1/modules/hongguo/` 提交回仓库。
-4. App 下次启动自动更新。
+1. 在 GitHub 网页里编辑 `src/main.js` 并提交。
+2. `publish-source` Action 自动打包、签名，把新版本写进 `v1/modules/hongguo/` 并提交回仓库。
+3. App 下次启动自动更新。
+
+想指定版本号（例如 2.0.0）时，把 `src/manifest.json` 的 `version` 调大即可；Action 会优先用你写的版本，否则自动 +1。
 
 第一次使用前，需要在仓库 **Settings → Secrets and variables → Actions → New repository secret** 添加：
 
