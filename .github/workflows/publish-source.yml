@@ -1,0 +1,50 @@
+name: publish-source
+
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'tools/sign_source.py'
+      - '.github/workflows/publish-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-source
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install cryptography
+        run: pip install cryptography
+
+      - name: Sign module
+        env:
+          SOURCE_SIGNING_KEY: ${{ secrets.SOURCE_SIGNING_KEY }}
+        run: python tools/sign_source.py
+
+      - name: Commit published files
+        run: |
+          if git diff --quiet -- v1; then
+            echo "no changes"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add v1
+          git commit -m "publish source ${GITHUB_SHA::7}"
+          git push
